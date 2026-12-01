@@ -1,3 +1,18 @@
+gpt2codex (0.1.4) unstable; urgency=medium
+
+  * Add opt-in Queue preapproval and native network and filesystem profiles
+    with explicit read, write and deny paths. Base read access still applies.
+  * Add verified Issue comment and Artifact attachments, bridge-managed
+    .patches storage, and workspace policy V3.
+  * Correct Queue handoff delivery and add a project permissions editor
+    with native command prefix defaults, approval prompts and forbids.
+  * Add Follow log and PREAPPROVED desktop notifications, and default to
+    20-second polling with the same minimum.
+  * Prepare idle anchors automatically for the opt-in project-screen canary.
+  * Distribute the Queue guide and check offline command rules in release CI.
+
+ -- Pitriss <5106460+Pitriss@users.noreply.github.com>  Mon, 30 Nov 2026 15:10:50 +0100
+
 gpt2codex (0.1.3) unstable; urgency=medium
 
   * Run experimental armhf builds and tests under a full-system ARMv7 kernel

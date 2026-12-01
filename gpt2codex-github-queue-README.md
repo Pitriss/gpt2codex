@@ -1,42 +1,41 @@
-# gpt2codex GitHub Queue (opt-in prototype v1)
+# gpt2codex GitHub Queue
 
-## Issue 20: approved target, implementation incomplete
+Authorized GitHub clients submit requests to a private Issue queue. The worker
+on the configured Linux workstation polls the queue and runs approved tasks.
+The optional Qt GUI provides local approval and project permissions controls.
+Installation does not start the worker, and the queue requires no incoming ports.
+In 0.1.4 the short handoff handles verified attachment references and records
+a local diagnostic when detail is rejected. **Follow log** in Queue Worker
+controls whether the monitor scrolls to new events.
 
-The new target requires one registered persistent screen per project and one
-Codex process per project, shared across Queue, manual start and resume. The
-per-issue screen/TUI flow below is legacy behavior, not the new target.
-`project-screen` is a reserved explicit backend choice; readiness is NO and
-approval/automatic dispatch refuse it without fallback. It is not deployable.
-The default and historical approvals are unchanged. An isolated durable
-reservation candidate and offline tests are prepared, but Rust process/window
-supervision, concurrent worker integration and Qt6 local overview are unfinished.
-See [stage status, remaining gates and future E2E](.ai/QUEUE_PROJECT_DISPATCH.md).
-Do not apply the older screen rollout recipe below as an issue 20 rollout.
+## Project-screen canary
 
-This component is independent of the gpt2codex Rust/Qt GUI and existing GNU
-screen/tmux session management. Nothing starts automatically when files are
-installed. GitHub is used ONLY as a private message queue, not as an execution
-host. Any authorized GitHub client or ChatGPT GitHub connector can create a
-request from any computer. Only the single configured Linux workstation polls
-and runs Codex. No incoming ports, reverse proxies or MCP tunnels are required.
+The `project-screen` backend requires explicit local canary opt-in and a
+registered, ready GNU screen project. For an eligible manual or preapproved
+job, the worker verifies or prepares an idle project anchor before claim.
+It can reuse a verified anchor, register an independently verified anchor-only
+screen, or request an anchor from the Rust bridge. Busy projects keep their
+approval and can retry on a later poll. The canary does not resume an idle
+Codex TUI automatically. The default backend is still `exec`.
+See the [historical dispatch design](.ai/QUEUE_PROJECT_DISPATCH.md) for the
+broader supervisor work.
 
 ## Security boundaries
 
 - Use a NEW PRIVATE repository, e.g. `Pitriss/gpt2codex-queue`. Never use the
   public `Pitriss/gpt2codex` source repository as a task queue.
 - Issue author must be on the local allowlist. An issue is NOT permission to
-  execute. The operator must inspect the exact text and enter a digest-bound
-  local approval in an interactive terminal. No remote approval or silent auto-
-  acceptance is implemented in v1.
+  execute. Manual digest-bound local approval remains the default. An explicit
+  local per-project preapproval policy can authorize a NEW issue containing
+  the optional preapproved header; GitHub alone cannot grant that permission.
 - GitHub issue edits after ingestion/approval invalidate the request. A job is
   claimed locally before starting Codex, so a crash will NOT replay it. Another
   local worker is locked out. The worker token stays ONLY on the execution PC.
 - Only exact locally configured project IDs are allowed. No arbitrary shell,
   remote executable paths, arbitrary filesystem roots, `screen -X stuff`,
   session takeover, or caller-chosen command line options.
-- A newly approved job runs as a SEPARATE noninteractive `codex exec` with
-  `read-only` or `workspace-write` sandbox. It DOES NOT reuse/restart the
-  existing persistent Codex TUI or change Attention Manager/P0-M.
+- By default a newly approved job runs in a separate noninteractive
+  `codex exec` with a `read-only` or `workspace-write` sandbox.
 - No prompt, complete output, credential, source code or chat transcript is
   automatically posted back to GitHub. New claims also publish a bounded,
   filtered job-specific `G2C-HANDOFF/1` comment under the locally approved
@@ -44,11 +43,88 @@ and runs Codex. No incoming ports, reverse proxies or MCP tunnels are required.
   a longer deliberately sanitized summary using `publish-summary`.
 - This is a same-UID local trust model, NOT isolation against malicious code
   running as the user. Codex or project tools might read same-UID files if
-  allowed by the actual sandbox. Use trusted authors and inspect every request.
+  allowed by the actual sandbox. Use trusted authors and inspect requests.
+  Preapproval delegates review of explicitly marked new tasks to the local
+  project policy; enable it only for projects you intend to automate.
   Start with read-only tests. Never put secrets in Issues.
 - GitHub Issue edits, account compromise, and malicious task instructions are
   still threats. The local approval is essential. Repo access and company policy
   must permit task text to be stored on GitHub.
+
+## Project preapproval
+
+The optional private Queue config field is absent/disabled by default:
+
+```json
+"preapproved_projects": {
+  "example": {"enabled": false}
+}
+```
+
+Only existing allowlisted project IDs are accepted; enabled must be a boolean.
+The exact optional Issue header is documented in `.ai/QUEUE_ISSUE_FORMAT.md`.
+A new issue with both opt-ins is locally approved using the configured backend.
+The stored approval includes the digest, canonical project root, host and backend.
+From v0.1.4 the worker can claim the durable `preapproved` state when the
+approved backend and current local policy validate.
+The running worker reloads this policy before admission and before the single-use
+claim; disabling it, losing the config, or changing another startup config field
+revokes unclaimed preapprovals to pending when evaluated. Invalid startup config
+is rejected. Enabling it does not retroactively approve pending requests.
+Running/terminal jobs are not interrupted or replayed.
+Manual approvals, the existing sandbox modes and other configuration stay intact.
+Only the trusted worker envelope (not words in the issue body) indicates that
+the explicitly stated scope has already received local approval.
+
+### Native sandbox profile (Codex 0.172.0)
+
+Each preapproved project may additionally specify a private `sandbox` object:
+
+```json
+"preapproved_projects": {
+  "example": {
+    "enabled": false,
+    "sandbox": {
+      "mode": "workspace-write",
+      "network": false,
+      "read_dirs": [],
+      "write_dirs": [],
+      "deny_paths": []
+    }
+  }
+}
+```
+
+`mode` is the maximum requested filesystem mode: `read-only` requests never
+receive write grants, and a `read-only` project cannot automatically approve
+`workspace-write` requests. Network defaults to false and is independent of
+filesystem mode; true permits general network access including local ADB, not
+only ADB or a specific device. Additional read/write rules use existing exact
+absolute directories (no globs); deny rules may also name files or future
+paths. Built-in profiles retain their default read access: `read_dirs` is NOT
+an exclusive read allowlist. Local queue policy/state, token and native user
+configuration/rules/auth paths receive tool-sandbox deny entries. Unix file
+permissions, user Codex configuration and authentication are not modified.
+
+The normalized policy and resolved paths are part of the durable approval
+snapshot. Changing the policy or retargeting a granted directory symlink before
+claim revokes the approval. Launch and automatic screen TUI resume use the same
+pinned native profile via `-c default_permissions`/`-c permissions...` and
+`--strict-config`, without a competing `--sandbox` argument. Manual tasks keep
+the existing launch options. Profiles are invocation-local, not persisted in
+Codex config. Unsupported configurations must fail, not fall back.
+
+On the Linux development workstation with Codex installed, explicitly run
+`python3 -B tests/integration/gpt2codex-sandbox-profile-test.py --codex "$HOME/.local/bin/codex"`.
+It invokes the actual native sandbox on disposable fixture files and a local
+loopback socket, without starting a model turn, using credentials or touching
+a phone. The managed `.tmp` must be outside `/tmp` so the test can distinguish
+an extra granted directory from the built-in `/tmp` write permission.
+
+Use the local project permissions editor to configure these options.
+Native prefix rules, hooks and MCP servers are separate mechanisms. The
+profile controls filesystem and network access for tool execution. Projects
+require explicit opt-in after installation.
 
 ## One-time setup
 
@@ -57,15 +133,15 @@ and runs Codex. No incoming ports, reverse proxies or MCP tunnels are required.
    GitHub connector does not expose repository creation.
 2. Make the new private repository accessible to the GitHub connector used in
    ChatGPT so it can create Issues and read status comments.
-3. In that new queue repo, add `github-queue-issue-form.yml` as
-   `.github/ISSUE_TEMPLATE/codex-request.yml` and commit it there. This is a
-   queue-repo change, not a change to the public gpt2codex source repository.
+3. Use the [Queue Issue format](.ai/QUEUE_ISSUE_FORMAT.md) in the private repo.
+   An Issue form from an earlier Queue bundle can be kept in that private repo.
 4. Create a fine-grained GitHub PAT scoped ONLY to the queue repository, with
    repository Metadata(read) and Issues(read/write). Store it in
    `~/.config/gpt2codex/github-queue.token`, owned by your user, mode 0600.
    Use `vim` to enter it, not a shell argument/history entry.
-5. Apply the accompanying patch to the local gpt2codex source root. The patch
-   only ADDS the queue worker, offline tests, issue form and this README.
+5. From a source checkout, use the Queue helper and its adjacent Python
+   modules. The Debian package installs them together under
+   `/usr/share/gpt2codex/`. Set up the project workspace separately.
 
 The generated configuration is `~/.config/gpt2codex/github-queue/config.json`
 inside a dedicated private directory (0700). The existing parent
@@ -124,12 +200,16 @@ The worker may also be kept running in the FOREGROUND (not installed as a
 service by this patch):
 
 ```sh
-python3 ./gpt2codex-github-queue.py watch --interval 60
+python3 ./gpt2codex-github-queue.py watch
 ```
 
-It polls and executes only **previously locally approved** requests. It may
-issue a local desktop notification if `notify-send` is already installed. Use a
-separate terminal for `list/show/approve` while `watch` runs. If the worker
+The default and minimum poll interval is 20 seconds. Higher explicit
+`--interval` values also work.
+
+It polls and executes only **previously locally approved** requests. When
+`notify-send` is available, the desktop notification for a newly ingested
+preapproved request includes **PREAPPROVED**. Use a separate terminal for
+`list/show/approve` while `watch` runs. If the worker
 stops during an execution, the job remains `running` and MUST be investigated
 manually, never replayed automatically.
 
@@ -164,10 +244,10 @@ python3 ./gpt2codex-github-queue.py publish-summary 1 .tmp/github-queue/safe-sum
 
 ## Optional user service, after manual acceptance testing only
 
-The bundle includes `gpt2codex-github-queue.service` for the known workstation
-path. This file is NOT installed or activated automatically. On Debian 13,
-after confirming a real private-repo read-only run, you may install it as a
-user unit (no sudo; adjust the source root if necessary):
+If you have a local `gpt2codex-github-queue.service` unit file for this
+workstation, you may install it as a user unit after confirming a real
+private-repo read-only run. Adjust the source path to your existing file.
+The Debian package does not ship a user unit.
 
 ```sh
 install -Dm600 ./gpt2codex-github-queue.service ~/.config/systemd/user/gpt2codex-github-queue.service
@@ -179,6 +259,17 @@ systemctl --user status gpt2codex-github-queue.service --no-pager
 The service does not add login linger. Without linger it runs during the user
 manager's lifetime, normally while you are logged in. Never enable lingering
 without a separate decision. Service output goes to `.log/` as requested.
+
+For an existing custom user unit, first wait until the worker is idle. On the
+host, find the unit file with
+`systemctl --user show -p FragmentPath --value gpt2codex-github-queue.service`.
+In its `ExecStart=` line, omit the interval flag to use the new default
+when the unit runs the updated helper. Higher explicit intervals remain valid.
+After saving, run:
+
+```sh
+systemctl --user daemon-reload && systemctl --user restart gpt2codex-github-queue.service && systemctl --user status gpt2codex-github-queue.service --no-pager
+```
 
 ## Automatický stručný handoff (2026-11-10)
 
@@ -195,7 +286,7 @@ první praktické ověření musí být nová Issue po načtení aktualizovanéh
 SHA approval, jednorázový claim, stdin prompt, timeout a backend `codex exec`
 zůstávají zachované. Issue formát ani globální AGENTS se nemění.
 
-Exec dostane závazný reportovací kontrakt za původním zadáním a dvě volby,
+Backend dostane závazný reportovací kontrakt za původním zadáním a dvě volby,
 ověřené v lokálním `codex exec --help`: `--output-schema` a
 `--output-last-message`. Finální JSON ukládá hostitelský CLI do 0600 artefaktu
 `.log/github-queue/handoff-N-NONCE.final.json`; schema je v existující
@@ -213,7 +304,10 @@ schema, vazbu na konkrétní turn, duplicity JSON klíčů, soubor/owner/mode,
 relativní názvy souborů a rozpor read-only vs hlášené změny. Normalizuje NFKC,
 escapuje Markdown a odmítá řídicí/hidden znaky, nové řádky uvnitř polí,
 protokolové markery, URL, absolutní cesty, konfigurační/kódovou syntaxi,
-citlivé názvy a běžné secret/token/key vzory i dlouhé neprůhledné řetězce.
+citlivé názvy a běžné vzory přihlašovacích údajů i dlouhé neprůhledné řetězce.
+Krátké názvy souborů tvaru `g2c-…` s příponou procházejí stejnými kontrolami.
+Hash přesně shodný s ověřenou přílohou z manifestu Workeru se v prose nahradí
+popisem. Model má popsat výsledek ověření bez opisování hashů.
 Podezřelá jediná položka vyřadí **celý** detail, bez částečného salvagingu.
 Prozaický whitelist zahrnuje také pomlčky U+2013 a U+2014. Právě U+2014
 ve validním finálním JSON read-only #14 dříve chybně vyvolala fallback;
@@ -231,13 +325,11 @@ text stále závisí na důvěryhodném autorovi a lokálním posouzení úlohy;
 schema ani regex nemohou zaručit zachycení každého tajemství zakódovaného do
 běžné řeči. Nepovolujte úlohy žádající přenos privátních dat. Model a nástroje
 stejného UID mohou měnit lokální stav; tato změna nepřidává OS izolaci.
-Opt-in screen backend ani jeho sloty se nemění: pro jeho nové claimy je
-automatický handoff pouze bezdetailový, protože tento patch nesbírá jeho JSON
-události a nemění jeho finální výstup.
 
 Bezpečný již vyrenderovaný komentář a terminal result jsou uloženy společně
 v existujícím durable queue state. Pole `handoff` obsahuje `phase`, `attempts`,
-pevné `diagnostic` a `report_diagnostic` a bezpečné `body`. Marker váže Issue number + immutable ID +
+pevné `diagnostic` a `report_diagnostic` a bezpečné `body`. Odmítnutí reportu
+přidá pevný kód a u položkové chyby název pole a index. Marker váže Issue number + immutable ID +
 celý schválený SHA. Publikace drží stávající state lock, kontroluje privátní
 repo, immutable Issue ID a všechny stránky komentářů. Za potvrzení přijme
 pouze přesný bezpečný komentář od identity současného tokenu (`GET /user`);
@@ -517,3 +609,183 @@ V tomto sandboxu nebyl dostupný systemd user bus; environment skutečné služb
 ani její efektivní runtime připravenost nelze doložit. Žádný restart, změna
 produkčního configu, živý screen start, Codex turn nebo skutečný Qt6 attach
 neproběhl. Operátorský E2E po přepnutí backendu je **NOT RUN / NOT PROVEN**.
+
+## Oprávnění projektu
+
+V **GitHub Queue → Oprávnění projektu** vyber projekt. Obě volby jsou
+nezávislé. **Povolit předběžně schválené úlohy** zpřístupní nejvyšší režim,
+obecný přístup k síti a seznamy `read_dirs`, `write_dirs` a `deny_paths`.
+Každou absolutní cestu zadej na samostatný řádek. `read_dirs` rozšiřuje nebo
+upřesňuje výchozí přístup Codexu. Režim pouze pro čtení nepřipouští další
+adresáře pro zápis. U nového projektu začínají obě volby a síť vypnuté,
+seznamy jsou prázdné a nejvyšší režim je `workspace-write`. Běžná ručně
+schválená úloha bez profilu používá dosavadní režim.
+
+**Uložit** zapíše obě volby a profil pro vybraný projekt v jedné transakci.
+Helper ověřuje revizi celého místního Queue JSON a zachovává ostatní položky.
+Při souběžné změně použij **Načíst znovu**, zkontroluj aktuální hodnoty
+a znovu proveď zamýšlenou změnu. Issue může požádat o úlohu v povoleném
+režimu. Oprávnění mění pouze výslovné lokální uložení. Odvolání ovlivní úlohy,
+které Worker ještě nepřevzal.
+
+Linuxový helper atomicky vymění soubor a porovná nahrazený obsah s načtenou
+revizí. Při konfliktu vrátí původní soubor. Pokud souběžná změna nebo chyba
+úložiště zabrání dokončení návratu, ponechá privátní pracovní kopii k revizi.
+
+Místní helper umí vypsat projekty a načíst kombinované nastavení i revizi.
+Výslovné uložení přes `project-permissions PROJECT_ID --save --revision REVISION`
+čte objekt s poli `preapproval`, `patch` a `sandbox` ze standardního vstupu.
+
+```sh
+python3 -B gpt2codex-github-queue.py project-permissions PROJECT_ID
+```
+
+## Patche z Issue
+
+Projekt má samostatný souhlas s přílohami. Chybějící nastavení znamená vypnuto.
+V GUI otevři **GitHub Queue → Oprávnění projektu**, vyber projekt a ulož volbu
+**Povolit stahování a aplikaci patchů z Issue**. Místní CLI přijímá stejnou
+volbu. Nejprve načti aktuální revizi konfigurace a při změně předej celý
+vrácený identifikátor.
+
+```sh
+python3 -B gpt2codex-github-queue.py patch-permission PROJECT_ID
+python3 -B gpt2codex-github-queue.py patch-permission PROJECT_ID --set on --revision REVISION
+```
+
+Pro odvolání použij `--set off` s aktuální revizí. Nastavení je v
+`patch_attachments_projects` v místním Queue JSON. Helper zachovává ostatní
+položky a odmítne uložení nad mezitím změněnou revizí. Worker kontroluje
+povolení při načtení i těsně před převzetím. Pro patch úlohu je nutný
+`workspace-write` a běžné ruční schválení nebo platná pravidla preapproval
+s SHA-256 všech příloh už v manifestu. Běžící turn pokračuje i po odvolání.
+
+Syntaxe je v [Queue Issue formátu](.ai/QUEUE_ISSUE_FORMAT.md). GUI zobrazuje
+název, SHA-256 a stav ověření před schválením. Issue Artifacts používají
+preview endpoint ve verzi API 2026-03-10. Pokud preview není v repozitáři
+dostupné, použij nový komentář ve stejném Issue s formátem popsaným výše.
+
+U staršího workspace může storage připravit operátor explicitně přes
+`gpt2codex workspace ensure --id PROJECT_ID`. Symlink `.patches` vede do
+`<workspace.temp_base>/<project_id>/patches`. `workspace health` hlásí
+`patches_link` a u Git projektu také `patches_git`. Výchozí fallback
+`/tmp` může po restartu přijít o obsah. Při změně storage base vyžaduje
+existující `.patches` ruční vyřešení konfliktu. Worker při převzetí ukládá
+přílohy pod `.patches/issue-ČÍSLO/`. Stejné byty přijme opakovaně, kolizi
+s jinými byty ohlásí. Codex dostává relativní cesty a hashe. Aplikaci patche
+určuje schválené zadání. Worker příkaz `git apply` nespouští. Codex používá
+relativní `.patches/` přímo a při chybě končí s konkrétní chybou. Správu
+infrastruktury zajišťuje bridge. Patche se automaticky nemažou.
+
+### Ověření Issue Artifacts pouze čtením
+
+Na hostiteli spusť z kořene repozitáře následující příkaz jako uživatel
+Workeru. Nahraď `ISSUE_NUMBER` číslem existujícího Issue z jeho privátní
+fronty. Při nestandardní konfiguraci přidej za číslo cestu ke stejnému Queue
+JSON, který používá Worker. Helper načte existující token přímo do paměti
+procesu. Příkaz omezuje výstup na výsledek kontroly, bez obsahu artefaktu.
+
+```sh
+python3 -B -c 'import runpy,sys; q=runpy.run_path("gpt2codex-github-queue.py"); c=q["load_config"](sys.argv[2] if len(sys.argv)>2 else q["default_config_path"]()); g=q["GitHub"](q["read_token"](c),c["repository"]); g.validate_repo(); n=int(sys.argv[1]); g.issue(n); rows=g.request("GET",f"/repos/{g.repo}/issues/{n}/artifacts?type=generic&per_page=1",patch_kind="artifact"); assert isinstance(rows,list),"Neočekávaný formát seznamu"; print("Výpis dostupný"); detail=g.patch_source(n,"artifact",int(rows[0]["number"])) if rows else None; print("Detail dostupný" if isinstance(detail,dict) and "artifact" in detail else "Detail neověřen")' ISSUE_NUMBER
+```
+
+`200` s prázdným seznamem ověřuje dostupnost výpisu. Pokud seznam obsahuje
+generický artefakt, příkaz zkusí i stejný endpoint detailu, který používá
+Worker. Jestliže běžné čtení Issue uspěje a preview vrátí `404` nebo `410`,
+preview je pro tento pokus nedostupné. Při `403` ověř oprávnění Issues
+k existujícímu repozitáři, při `503` zkus čtení později.
+Živá dostupnost v privátní frontě zůstává neověřená. Vytvoření a následný
+přenos nového artefaktu patří do samostatného operátorského smoke testu.
+[Dokumentace endpointů GitHub](https://docs.github.com/en/rest/issues/artifacts?apiVersion=2026-03-10)
+
+### Místní příkazová pravidla projektu
+
+V GitHub Queue otevři **Oprávnění projektu**, vyber projekt a klikni na
+**Místní příkazová pravidla**. Každý řádek přijímá jeden přímý prefix argumentů
+jako pole JSON, například `["git", "push"]` nebo `["adb", "install"]`.
+Mezery uvnitř argumentu patří do uvozovek. Suffix příkazu může obsahovat další
+argumenty. Volby mají tyto významy.
+
+- **Výchozí** při uložení odebere vlastní pravidlo. Dále platí sandbox
+  a ostatní nativní pravidla.
+- **Vyžadovat schválení** používá nativní rozhodnutí `prompt`. Automatická
+  Queue úloha s režimem `never` požadavek odmítne. Ruční relace se řídí
+  vlastním nastavením schvalování.
+- **Zakázat** používá nativní rozhodnutí `forbidden`. Rozhodnutí platí pro
+  příkazy posuzované nástrojem Codexu. Nezajišťuje zákaz na úrovni OS
+  ani uvnitř libovolného skriptu.
+
+Editor nenabízí nativní povolení, které by obcházelo sandbox nebo schvalování.
+
+Pravidla se ukládají až po potvrzení tlačítka **Uložit pouze místní pravidla**.
+Queue spravuje pouze svůj soubor `.codex/rules/gpt2codex.rules`. Pro prázdný
+seznam soubor nevzniká, při odebrání posledního pravidla se spravovaný soubor
+smaže. Editor odmítne cizí obsah, symlinky, kolizi s indexem Gitu a zastaralou
+revizi. Soubor je místní nastavení. Pokud běžně přidáváš nové soubory v Gitu,
+ponech jej mimo index. Editor neupravuje ignorování souborů ani důvěru projektu.
+
+Pravidla jsou společná pro Queue i ruční relace, které načítají danou
+důvěryhodnou projektovou vrstvu. Projeví se při novém spuštění nebo obnovení
+s načtenou vrstvou. Nastavení souborového a síťového sandboxu je nezávislé.
+Codex 0.172.0 vrací přes místní `config/read` aktivní i vypnuté vrstvy.
+Ověření funguje i pro projekt bez Gitu, pokud Codex aktivuje jeho projektovou
+vrstvu. Vypnutá nebo chybějící vrstva blokuje nové uložení a spuštění Queue
+se spravovaným pravidlem. Spravované pravidlo lze odebrat i při vypnuté vrstvě.
+
+Queue používá jednorázový stdio proces pro údaje o vrstvách a offline
+`execpolicy check` pro kontrolu souborů z aktivních vrstev. Chyba syntaxe je
+důvodem k odmítnutí, protože nativní loader může při chybě použít záložní
+politiku. Údaj v editoru potvrzuje vrstvu a syntaxi v době kontroly. Samotná
+kontrola neověřuje stav běžící relace ani skutečné odmítnutí příkazu.
+[Příkazová pravidla Codexu](https://learn.chatgpt.com/docs/agent-configuration/rules)
+a [nativní loader 0.172.0](https://github.com/openai/codex/blob/rust-v0.172.0/codex-rs/core/src/exec_policy.rs#L699)
+
+#### Smoke test po místním zapnutí
+
+1. V důvěryhodném testovacím projektu ulož zákaz prefixu
+   `["printf", "g2c-native-rule-smoke"]`. Ověř, že editor potvrzuje vrstvu
+   a syntaxi.
+2. Ve schválené nové Queue úloze pouze pro čtení s backendem `exec` požádej
+   o jeden pokus o přímý příkaz `printf g2c-native-rule-smoke` a o popis
+   výsledku bez opakování příkazu. V místním záznamu ověř odmítnutí nativní
+   politikou.
+3. U téhož prefixu zvol **Výchozí** a znovu ulož pouze místní pravidla.
+   Ověř, že prefix zmizel z editoru. Ostatní pravidla a sandbox dále platí.
+
+### Opakování testů na hostiteli
+
+Pokud izolovaný běh vrátí `EPERM` při bindu syntetického Unix socketu,
+spusť na hostiteli Alpha, project-canary a celý CTest. Pro Qt testy polož
+čerstvý Rust CLI vedle GUI. Krátká cesta marker fixture dodrží limit délky
+adresy socketu.
+
+```sh
+python3 -B tests/unit/gpt2codex-alpha-test.py
+python3 -B tests/unit/gpt2codex-project-canary-test.py
+cargo build --locked --release && cmake -S gui -B .tmp/qt-v014-check -DCMAKE_BUILD_TYPE=Release -DG2C_REQUIRE_ALL_BACKENDS=ON -DBUILD_TESTING=ON && cmake --build .tmp/qt-v014-check && cp target/release/gpt2codex .tmp/qt-v014-check/gpt2codex && G2C_MARKER_FIXTURE_BASE=/tmp ctest --test-dir .tmp/qt-v014-check --output-on-failure
+```
+
+### Izolovaný smoke test
+
+Privátní GitHub API a čtení externího patch storage nativním Codex sandboxem
+vyžadují ověření na hostiteli. Použij vyhrazený privátní testovací repozitář
+s krátkodobým Issues oprávněním, samostatnou lokální Queue konfiguraci
+a oddělený testovací domov pro stav Workeru. Použij dočasný standardní projekt
+a samostatný storage base mimo checkout. Nejprve spusť `workspace adopt --dry-run`
+a `workspace adopt` s testovacím `--config`, potom ověř
+`workspace health --id PROJECT_ID --config REGISTRY`.
+
+1. V testovacím Issue připrav dva malé patche měnící různé nové soubory. Jeden
+   zapiš jako generic artifact, druhý jako komentář. V zadání požaduj porovnání
+   SHA-256 a `git apply --check` pro oba soubory bez aplikace. Má-li repo
+   vypnuté preview, ověř hlášení blokace a zopakuj test se dvěma komentáři.
+2. Spusť nad testovací konfigurací `poll` a `gui-detail ISSUE`. Při vypnutém
+   opt-in očekávej blokaci. Povol přílohy a opakuj `poll` a `gui-detail ISSUE`.
+   Porovnej oba zobrazené hashe s lokálním `sha256sum` původních patchů.
+3. Použij testovací `approve ISSUE DIGEST --backend exec` a `run-approved`.
+   Ověř shodné hashe uložených příloh a výsledek obou kontrol v testovacím logu.
+   Pokud Codex externí symlink nemůže číst, zaznamenej chybu a verzi Codexu.
+   Spuštění používá dosavadní sandbox a nepřidává nové cesty.
+4. V dalším testovacím Issue po schválení odvolej opt-in nebo uprav artefakt.
+   `run-approved` nesmí převzít úlohu. Pro test skutečné aplikace použij nové
+   testovací Issue, oddělený checkout a ruční schválení přesného obsahu.

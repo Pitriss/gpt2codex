@@ -444,6 +444,10 @@ fn check_recoverability(record: &Record, listed: &[LiveSession], old_process_ali
 /// Does not start, attach, terminate or send input to ANY screen session.
 /// Preserves the original owned record as an archive in the same private directory.
 pub fn recover(config: &Path, id: &str) -> Result<Recovery> {
+    recover_checked(config, id, None)
+}
+
+pub fn recover_checked(config: &Path, id: &str, expected: Option<(&str, u64)>) -> Result<Recovery> {
     let target = Target::Project(id);
     let _ = target.screen_name()?; // reject reserved/unsafe project IDs
     let registry = ProjectRegistry::load(config).map_err(|_| err("cannot load project registry"))?;
@@ -454,6 +458,11 @@ pub fn recover(config: &Path, id: &str) -> Result<Recovery> {
     let path = record_path(&state_root, target)?;
     let record = read_record(&path)?.ok_or_else(|| err("screen slot is not registered"))?;
     let record = validated_record(target, record, &project_root)?;
+    if let Some((full_id, ticks)) = expected {
+        if record.full_id.as_deref() != Some(full_id) || record.process_start_ticks != Some(ticks) {
+            return Err(err("screen generation changed before recovery"));
+        }
+    }
     let current = current_sessions()?;
     let (Some(pid), Some(ticks)) = (record.pid, record.process_start_ticks) else {
         return Err(err("unconfirmed screen record; recovery refused"));
@@ -521,27 +530,42 @@ pub fn start(config: &Path, target: Target<'_>, task: &str) -> Result<Status> {
 }
 
 pub fn start_with_attention(config: &Path, target: Target<'_>, task: &str, attention: bool) -> Result<Status> {
-    start_impl(config, target, task, attention, false)
+    start_impl(config, target, task, attention, false, None)
 }
 
 /// Operator-approved, registered project screen with a non-Codex first window.
 /// No existing session is adopted and no Codex process is launched.
 pub fn start_anchor(config: &Path, target: Target<'_>, task: &str) -> Result<Status> {
+    start_anchor_checked(config, target, task, None)
+}
+
+pub fn start_anchor_checked(
+    config: &Path, target: Target<'_>, task: &str, expected_root: Option<&Path>,
+) -> Result<Status> {
     if !matches!(target, Target::Project(_)) {
         return Err(err("anchor-only start requires a project, not bridge"));
     }
-    start_impl(config, target, task, false, true)
+    start_impl(config, target, task, false, true, expected_root)
 }
 
-fn start_impl(config: &Path, target: Target<'_>, task: &str, attention: bool, anchor_only: bool) -> Result<Status> {
+fn start_impl(
+    config: &Path, target: Target<'_>, task: &str, attention: bool, anchor_only: bool,
+    expected_root: Option<&Path>,
+) -> Result<Status> {
     crate::project_supervisor::manual_project_start_gate(config, target)?;
     let attention_args = if attention { Some(crate::attention_marker::launch_arguments(config, target, crate::multiplexer::Multiplexer::Screen)?) } else { None };
     validate_task(task)?;
     let registry = ProjectRegistry::load(config).map_err(|_| err("cannot load project registry"))?;
     let project_id = match target { Target::Bridge => "gpt2codex", Target::Project(id) => id };
     let root = target_root(&registry, target)?;
+    if expected_root.is_some_and(|expected| root != expected) {
+        return Err(err("registered project root changed before anchor start"));
+    }
     let health = workspace::health(config, project_id).map_err(|_| err("project workspace health failed"))?;
-    if !health.ready() { return Err(err("project workspace is not ready")); }
+    if expected_root.is_some() && health.root != root {
+        return Err(err("registered project root changed during workspace health"));
+    }
+    if !health.ready_for_session() { return Err(err("project workspace is not ready")); }
     let screen_name = target.screen_name()?;
     // Reject unsupported client setup without creating a reserved state record.
     let shell = if matches!(target, Target::Bridge) {

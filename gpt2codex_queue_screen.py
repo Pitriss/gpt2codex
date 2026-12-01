@@ -17,6 +17,7 @@ import uuid
 
 from gpt2codex_queue_dispatch import DispatchError, require_legacy_launch_allowed
 from gpt2codex_queue_codex import codex_options
+from gpt2codex_queue_patches import verify_installed
 
 SLOT_RE = re.compile(r"q[0-9]+-[0-9a-f]{12}\Z")
 
@@ -131,6 +132,16 @@ def prepare_slot(store, item, codex, cwd, prompt, backend='screen'):
         spec['project_validation'] = item.get('_project_validation')
     if '_approved_project_root' in item:
         spec['approved_project_root'] = item['_approved_project_root']
+    if '_workspace_binding' in item:
+        spec['workspace_binding'] = item['_workspace_binding']
+    if item.get('_preapproved') is True:
+        # Persist only the validated policy bound to the single-use claim.
+        # Missing policy is an error, never a fallback to the legacy sandbox.
+        spec['approval_origin'] = 'preapproved'
+        spec['sandbox_profile'] = item['_sandbox_profile']
+    if item.get('patches'):
+        spec['patches'] = item['patches']
+        spec['patch_binding'] = item['_patch_binding']
     spec['queue_repo_root'] = str(store.log_dir.parent.parent.resolve())
     spec['issue_id'] = item['id']
     spec['worker_host'] = socket.gethostname()
@@ -145,6 +156,15 @@ def prepare_slot(store, item, codex, cwd, prompt, backend='screen'):
         job = state['jobs'][str(item['number'])]
         if job['status'] != 'running' or job['digest'] != item['digest'] or job.get('screen_slot'):
             raise RuntimeError('Slot claim mismatch; no launch')
+        if job.get('patches') != spec.get('patches'):
+            raise RuntimeError('Slot patch identity mismatch; no launch')
+        if ('preapproval' in job) != (spec.get('approval_origin') == 'preapproved'):
+            raise RuntimeError('Slot approval origin mismatch; no launch')
+        if 'preapproval' in job and job['preapproval'].get('sandbox') != spec['sandbox_profile']:
+            raise RuntimeError('Slot sandbox profile mismatch; no launch')
+        approval = job.get('preapproval', job)
+        if approval.get('workspace_binding') != spec.get('workspace_binding'):
+            raise RuntimeError('Slot managed storage approval mismatch; no launch')
         job['screen_slot'] = slot.name
         job['worker_host'] = spec['worker_host']
         store.save(state)
@@ -157,6 +177,9 @@ def launch(store, item, codex, cwd, prompt, env=None):
     require_legacy_launch_allowed(env)
     env = clean_env()
     require_chatgpt(codex, env)
+    if item['mode'] == 'workspace-write':
+        from gpt2codex_queue_project import require_workspace_binding
+        require_workspace_binding(item.get('_workspace_binding'), item['project'], cwd)
     slot = prepare_slot(store, item, codex, cwd, prompt, backend='screen')
     spec = read(slot / 'spec.json')
     env['SCREENDIR'] = str(slot / 's')
@@ -267,15 +290,27 @@ def monitor_event(spec, event):
         pass
 
 
-def slot_options(spec):
+def slot_options(spec, *, resume=False):
     approved_root = spec.get('approved_project_root')
+    binding = spec.get('workspace_binding')
+    if spec['mode'] == 'workspace-write':
+        from gpt2codex_queue_project import require_workspace_binding
+        require_workspace_binding(binding, spec['project'], spec['cwd'])
     if spec.get('backend') == 'project-screen':
         import gpt2codex_queue_project as project
         kind = project.validate_start(spec.get('project_validation'), spec['project'],
                                       spec['cwd'], spec['codex'])
         if kind == 'non-git':
             approved_root = spec['cwd']
-    return codex_options(spec['mode'], spec['cwd'], approved_root)
+    if spec.get('approval_origin') == 'preapproved':
+        if 'sandbox_profile' not in spec:
+            raise RuntimeError('Missing preapproved sandbox; no launch')
+        return codex_options(spec['mode'], spec['cwd'], approved_root,
+                             policy=spec['sandbox_profile'], digest=spec['digest'],
+                             binding=binding, resume=resume)
+    if 'sandbox_profile' in spec:
+        raise RuntimeError('Unexpected sandbox profile on manual task')
+    return codex_options(spec['mode'], spec['cwd'], approved_root, binding=binding, resume=resume)
 
 
 def exec_arguments(spec):
@@ -283,10 +318,17 @@ def exec_arguments(spec):
 
 
 def resume_arguments(spec, thread_id):
-    return [spec['codex'], 'resume', *slot_options(spec), thread_id]
+    return [spec['codex'], 'resume', *slot_options(spec, resume=True), thread_id]
 
 
 def runner(slot):
+    from gpt2codex_queue_project import WorkspaceStorageError
+    from gpt2codex_queue_rules import RulesError, launch_check
+
+    def verify_rules(spec, env):
+        root = spec.get('queue_repo_root')
+        launch_check(spec['codex'], spec['cwd'], Path(root) / '.tmp' if root else None, env=env)
+
     require_legacy_launch_allowed()
     # Single-run marker is exclusive even if somebody invokes the runner twice.
     fd = os.open(slot / 'runner.claim', os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
@@ -318,6 +360,9 @@ def runner(slot):
                 if spec.get('backend') == 'project-screen':
                     pinned = executables.enter_context(project.pinned_executable(
                         spec['codex'], spec['project_validation']['codex_stamp']))
+                if spec.get('patches'):
+                    verify_installed(spec['patch_binding'], spec['number'], spec['patches'])
+                verify_rules(spec, env)
                 proc = subprocess.Popen(args, stdin=prompt, stdout=subprocess.PIPE, stderr=err,
                                         cwd=spec['cwd'], env=env, start_new_session=True, **pinned)
             write(slot / 'phase.json', events.metadata('exec_starting'))
@@ -346,6 +391,8 @@ def runner(slot):
         if not events.success(rc):
             rc = rc or 125
     except Exception as exc:
+        if isinstance(exc, (WorkspaceStorageError, RulesError)):
+            print(str(exc), file=sys.stderr, flush=True)
         signal.alarm(0)
         if proc and proc.poll() is None:
             os.killpg(proc.pid, signal.SIGTERM)
@@ -365,6 +412,9 @@ def runner(slot):
     try:
         require_legacy_launch_allowed()
         args = resume_arguments(spec, events.thread_id)
+        if spec.get('patches'):
+            verify_installed(spec['patch_binding'], spec['number'], spec['patches'])
+        verify_rules(spec, env)
         write(slot / 'resume.json', {'thread_id': events.thread_id, 'prompt_supplied': False,
                                     'verification': 'NOT PROVEN', 'argv': args})
         # The runner already owns the screen PTY. No stuffing, shell, or second prompt.
@@ -375,6 +425,8 @@ def runner(slot):
         tui_rc = tui.wait()
         write(slot / 'phase.json', {**result, 'phase': 'tui_exited', 'tui_exit_code': tui_rc})
     except (OSError, RuntimeError, DispatchError) as exc:
+        if isinstance(exc, (WorkspaceStorageError, RulesError)):
+            print(str(exc), file=sys.stderr, flush=True)
         write(slot / 'phase.json', {**result, 'phase': 'tui_failed',
                                    'error_type': type(exc).__name__})
         return 2

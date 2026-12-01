@@ -39,7 +39,8 @@ class AlphaTests(unittest.TestCase):
     def fixture_source(self):
         root = self.base/'source'
         root.mkdir()
-        for p in ['Cargo.toml','Cargo.lock','LICENSE','README.md','AGENTS.md','.gitignore','src/lib.rs','gui/main.cpp','.ai/templates/.project_codex.md']:
+        for p in ['Cargo.toml','Cargo.lock','LICENSE','README.md','gpt2codex-github-queue-README.md',
+                  'AGENTS.md','.gitignore','src/lib.rs','gui/main.cpp','.ai/templates/.project_codex.md']:
             file=root/p;file.parent.mkdir(parents=True,exist_ok=True);file.write_text('public synthetic source\n')
         return root
 
@@ -47,6 +48,12 @@ class AlphaTests(unittest.TestCase):
         paths = {str(path) for path in alpha.source_files()}
         self.assertIn('tests/unit/gpt2codex-alpha-test.py', paths)
         self.assertIn('tests/integration/gpt2codex-project-types-test.py', paths)
+        self.assertTrue({
+            'gpt2codex-github-queue-README.md', '.ai/QUEUE_ISSUE_FORMAT.md',
+            '.ai/templates/WORKSPACE_POLICY_V3.md', 'gpt2codex_queue_patches.py',
+            'gpt2codex_queue_rules.py', 'tests/unit/gpt2codex-queue-rules-test.py',
+            'tests/integration/gpt2codex-sandbox-profile-test.py',
+        } <= paths)
         self.assertIn('tools/diagnostics/gpt2codex-terminal-diagnostics.py', paths)
         self.assertIn('tools/maintenance/gpt2codex-project-cleanup.py', paths)
         self.assertNotIn('gpt2codex-project-types-test.py', paths)
@@ -249,8 +256,13 @@ class AlphaTests(unittest.TestCase):
             target=package/name;target.parent.mkdir(parents=True,exist_ok=True)
             shutil.copyfile('/bin/true',target)
         for name,data in {'usr/share/gpt2codex/backends.json':'{"konsole":true,"qtermwidget":true}',
+                          'usr/share/doc/gpt2codex/gpt2codex-github-queue-README.md.gz':'fixture',
                           'usr/share/doc/gpt2codex/cargo-licenses/versions.json':'[]'}.items():
             target=package/name;target.parent.mkdir(parents=True,exist_ok=True);target.write_text(data)
+        for name in ['gpt2codex-github-queue.py', *(
+            helper for helper in alpha.HELPERS if helper.startswith('gpt2codex_queue_')
+        )]:
+            (package/'usr/share/gpt2codex'/name).write_text('# synthetic helper\n')
         deb=self.base/'fixture.deb'
         built=subprocess.run(['dpkg-deb','--build','--root-owner-group',str(package),str(deb)],capture_output=True,text=True)
         self.assertEqual(built.returncode,0,built.stdout+built.stderr)

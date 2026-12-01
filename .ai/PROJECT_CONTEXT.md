@@ -1,5 +1,11 @@
 # Project context
 
+The 0.1.4 release preparation covers Queue preapproval and native profiles,
+verified Issue attachments, workspace policy V3, Queue handoff and permissions,
+and the opt-in project-screen anchor workflow. Debian 13 amd64 remains
+release-blocking and both ARM architectures remain experimental. See the
+[release notes](../README.md#github-queue-in-014) and [platforms and CI](PLATFORMS_CI.md).
+
 The 0.1.3 release preparation (2026-11-26) retains Debian 13 amd64 as the
 mandatory release platform and arm64/armhf as experimental targets. The
 ARMHF follow-up now builds and tests under a Debian ARMv7 kernel instead

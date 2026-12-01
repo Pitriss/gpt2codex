@@ -19,7 +19,8 @@ TREES = ['src', 'gui', 'tests', 'tools', 'debian', 'packaging', '.github', '.ai/
 AI_DOCS = {'README.md','PROJECT_CONTEXT.md','SECURITY.md','WORKFLOW.md','ARCHITECTURE.md','DECISIONS.md','PLATFORMS_CI.md','ATTENTION_OPT_IN.md',
            'P0_CODEX_CLIENT.md','P0_PROJECT_REGISTRY.md','P0_WORKSPACE_MANAGER.md','P0_EXISTING_PROJECTS.md',
            'P0_K2_RULES_MIGRATION.md','P0H_MCP_READONLY.md','P0I_SCREEN_QT6_DESIGN.md','P0J_READONLY_APP_SERVER.md',
-           'TMUX_COMPARISON.md','TMUX_LIFECYCLE.md','ALPHA_PACKAGING.md','ALPHA_COMMIT_FILES.md'}
+           'TMUX_COMPARISON.md','TMUX_LIFECYCLE.md','ALPHA_PACKAGING.md','ALPHA_COMMIT_FILES.md',
+           'QUEUE_ISSUE_FORMAT.md','QUEUE_PROJECT_DISPATCH.md'}
 HELPERS = [
     'gpt2codex-alpha.py',
     'gpt2codex-alpha-infra.py',
@@ -27,6 +28,8 @@ HELPERS = [
     'gpt2codex-ci.py',
     'gpt2codex-github-queue.py',
     'gpt2codex_queue_codex.py',
+    'gpt2codex_queue_patches.py',
+    'gpt2codex_queue_rules.py',
     'gpt2codex_queue_dispatch.py',
     'gpt2codex_queue_handoff.py',
     'gpt2codex_queue_project.py',
@@ -40,7 +43,8 @@ def run(args, **kwargs):
 
 
 def source_files():
-    paths = [ROOT / p for p in ['Cargo.toml', 'Cargo.lock', 'LICENSE', 'README.md', 'AGENTS.md', '.gitignore'] + HELPERS]
+    paths = [ROOT / p for p in ['Cargo.toml', 'Cargo.lock', 'LICENSE', 'README.md',
+                                'gpt2codex-github-queue-README.md', 'AGENTS.md', '.gitignore'] + HELPERS]
     paths += [p for p in (ROOT / '.ai').glob('*.md') if p.name in AI_DOCS]
     for tree in TREES:
         if (ROOT / tree).exists():
@@ -86,7 +90,7 @@ def audit():
         if any(re.search(pattern, data) and not (exception.get('sha256') == digest and exception.get('rule') == index)
                for index,pattern in enumerate(patterns)):
             findings.append({'file': str(name), 'reason': 'possible-secret-review-required'})
-        if any(part.lower() in {'target', '.tmp', '.log', '.git', '.codex', '.aws', '.ssh', 'node_modules'} for part in name.parts):
+        if any(part.lower() in {'target', '.tmp', '.log', '.patches', '.git', '.codex', '.aws', '.ssh', 'node_modules'} for part in name.parts):
             findings.append({'file': str(name), 'reason': 'private-or-generated-path'})
         manifest.append({'path': str(name), 'sha256': digest})
     return {'files': manifest, 'findings': findings, 'scan_scope': 'explicit candidate files only; heuristic scan is not a proof of absence'}
@@ -169,6 +173,13 @@ def inspect_deb(deb, expected_arch):
         modules = sorted(unpacked.glob('usr/lib/*/gpt2codex/backends/*.so'))
         assert len(modules) == 2 and {p.name for p in modules} == {'libgpt2codex-backend-konsole.so','libgpt2codex-backend-qtermwidget.so'}
         assert json.loads((unpacked/'usr/share/gpt2codex/backends.json').read_text()) == {'konsole':True, 'qtermwidget':True}
+        for name in HELPERS:
+            if name == 'gpt2codex-github-queue.py' or name.startswith('gpt2codex_queue_'):
+                assert (unpacked/'usr/share/gpt2codex'/name).is_file(), 'missing Queue helper: ' + name
+        docs = unpacked/'usr/share/doc/gpt2codex'
+        assert any((docs/name).is_file() for name in (
+            'gpt2codex-github-queue-README.md', 'gpt2codex-github-queue-README.md.gz'
+        )), 'missing Queue guide'
         binaries = [unpacked/'usr/bin/gpt2codex', unpacked/'usr/bin/gpt2codex-gui'] + modules
         machines = {'amd64':'Advanced Micro Devices X86-64','arm64':'AArch64','armhf':'ARM'}
         for binary in binaries:
@@ -179,7 +190,7 @@ def inspect_deb(deb, expected_arch):
             dynamic = subprocess.check_output(['readelf','-d',str(binary)], text=True)
             assert not any(('RPATH' in line or 'RUNPATH' in line) for line in dynamic.splitlines()), binary
         paths = [str(p.relative_to(unpacked)) for p in unpacked.rglob('*')]
-        assert not any(re.search(r'(^|/)(?:\.git|\.tmp|\.log|\.aws|\.codex|screen-sessions|tmux-sockets)(?:/|$)', p) for p in paths)
+        assert not any(re.search(r'(^|/)(?:\.git|\.tmp|\.log|\.patches|\.aws|\.codex|screen-sessions|tmux-sockets)(?:/|$)', p) for p in paths)
         assert not any('/systemd/' in p or '/autostart/' in p or '/cron' in p for p in paths)
         assert (unpacked/'usr/share/doc/gpt2codex/cargo-licenses/versions.json').is_file()
     print('ALPHA_PACKAGE=PASS architecture=' + expected_arch + ' modules=2 maintainer_scripts=0')

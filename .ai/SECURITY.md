@@ -48,7 +48,7 @@ reviewed sandbox and outbound filtering before remote MCP exposure.
 
 The eventual Workspace Manager, not Codex, will create missing `.tmp` and
 `.log` links under an explicitly approved bootstrap or setup step. It must
-verify expected targets `/tmp/<project_id>/tmp` and `/tmp/<project_id>/log`,
+verify expected targets under the configured storage base (`/tmp` by default),
 owner and mode, and reject conflicting entries. P0-D does not create them.
 
 ## P0-E local bootstrap safety boundary

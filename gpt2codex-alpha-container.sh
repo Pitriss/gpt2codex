@@ -35,6 +35,9 @@ if [ "$mode" = build ] || [ "$mode" = quick ]; then
         cargo build --frozen --bin gpt2codex
         python3 -B ./tests/integration/gpt2codex-project-types-test.py
         python3 -B ./tests/unit/gpt2codex-queue-recovery-test.py
+        # The main Queue suite includes offline sandbox profile coverage.
+        python3 -B ./tests/unit/gpt2codex-github-queue-test.py
+        python3 -B ./tests/unit/gpt2codex-queue-rules-test.py RulesTests
         python3 ./tests/unit/gpt2codex-alpha-test.py --light
         python3 ./tests/unit/gpt2codex-ci-test.py
         python3 ./gpt2codex-ci.py actionlint --destination /work/actionlint
@@ -48,6 +51,8 @@ if [ "$mode" = build ] || [ "$mode" = quick ]; then
     python3 ./gpt2codex-alpha.py inspect --deb "$deb" --arch "$arch"
     python3 ./tests/unit/gpt2codex-alpha-test.py
     python3 -B ./tests/unit/gpt2codex-queue-recovery-test.py
+    python3 -B ./tests/unit/gpt2codex-github-queue-test.py
+    python3 -B ./tests/unit/gpt2codex-queue-rules-test.py RulesTests
     python3 ./tests/unit/gpt2codex-ci-test.py
     sh -n ./gpt2codex-alpha-container.sh
     lintian --fail-on error "$deb"

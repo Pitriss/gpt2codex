@@ -1,5 +1,5 @@
-gpt2codex alpha
-==============
+gpt2codex
+=========
 
 One package per Debian architecture; identical .deb for Debian 13 and Devuan
 Excalibur. GNU screen and git are required. tmux and Codex are not bundled.
@@ -13,4 +13,6 @@ modification is supplied. Upgrades/removal leave user state and running servers
 alone. Closing the GUI only disconnects its own terminal clients.
 
 See /usr/share/doc/gpt2codex/gui/README.md for GUI behavior and boundaries.
+See gpt2codex-github-queue-README.md in the package documentation for Queue
+setup, defaults and runtime limits.
 Initial project setup is a separate explicit operator action, never installation.

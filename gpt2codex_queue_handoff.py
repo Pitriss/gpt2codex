@@ -27,6 +27,17 @@ SENSITIVE = re.compile(
     r'internal[ _-]?config|priv[aá]tn[ií].*konfigur|heslo|tajemstv|'
     r'id_rsa|id_ed25519|\.git/|\.npmrc|\.pypirc|\.pem\b|\.key\b|\.kube)'
 )
+PATCH_DIGEST = re.compile(r'[a-f0-9]{64}')
+LONG_WORD = re.compile(r'[A-Za-z0-9_+-]{32,}')
+# Allow structured filenames, including in prose. Protocol markers are not
+# filenames: their versions, fields and multiline syntax remain rejected.
+G2C_FILE = re.compile(
+    r'(?<![\w.-])g2c(?:-[a-z]{1,16}){1,6}\.[a-z]{1,8}(?![\w-]|\.[\w.])')
+AMBIGUOUS = re.compile(r'(?i)G2C[ –—-]|https?:|(?<![A-Za-z0-9_.-])/|[A-Za-z]:/|\.\.')
+
+
+class ReportRejected(ValueError):
+    """Only fixed diagnostic codes and known field locations."""
 
 
 def schema(item):
@@ -59,6 +70,9 @@ def instruction(item):
         'limitations and next_step describe unverified work and next action. '
         'Use empty arrays when unknown. Do not use Markdown, URLs, absolute paths, '
         'credentials, private configuration, code or protocol markers. '
+        'Use plain text without backticks, brackets, or multiline entries. '
+        'Describe patch verification without copying hashes or other identifiers into prose. '
+        'Keep the whole report short enough for a 6 KiB rendered comment. '
         'Do not write a report file yourself: the CLI saves this final answer outside '
         'the model tool sandbox, including for read-only jobs. '
         'Preserve any separately required local historical handoff only if writes are authorized.\n'
@@ -66,30 +80,37 @@ def instruction(item):
     )
 
 
-def safe_text(value, path=False):
+def safe_text(value, path=False, patch_digests=()):
     if not isinstance(value, str) or not 1 <= len(value) <= 220:
-        raise ValueError('text_size')
+        raise ReportRejected('text_size')
     value = unicodedata.normalize('NFKC', value)
     if len(value) > 220:
-        raise ValueError('normalized_size')
+        raise ReportRejected('normalized_size')
     # Reject controls, hidden/bidi text and non-prose syntax rather than trying
     # to salvage arbitrary code/configuration by replacing known token strings.
     if any(not (unicodedata.category(c)[0] in 'LN' or c in PROSE_PUNCTUATION) for c in value):
-        raise ValueError('text_syntax')
+        raise ReportRejected('text_syntax')
     value = ' '.join(value.split())
+    if path and (not re.fullmatch(r'[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)*', value)
+                 or any(p in ('.', '..') for p in value.split('/'))):
+        raise ReportRejected('relative_path')
     # Root helper filenames are deliberately descriptive. #24's real final
     # report was rejected solely for gpt2codex-supervisor-admission-test.py.
     # Exempt only this project's lower-case, short-word Python/shell helper
     # naming convention in the files field, never arbitrary prose or blobs.
     helper_path = (path and len(value) <= 80 and re.fullmatch(
         r'gpt2codex(?:-[a-z]{1,16}){2,6}\.(?:py|sh)', value))
-    if (not value or SENSITIVE.search(value)
-            or (re.search(r'[A-Za-z0-9_+-]{32,}', value) and not helper_path)
-            or re.search(r'(?i)G2C[ –—-]|https?:|(?<![A-Za-z0-9_.-])/|[A-Za-z]:/|\.\.', value)):
-        raise ValueError('sensitive_or_ambiguous')
-    if path and (not re.fullmatch(r'[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)*', value)
-                 or any(p in ('.', '..') for p in value.split('/'))):
-        raise ValueError('relative_path')
+    # Mask just the filename prefix for the protocol check. Run independent
+    # secret and path checks on the original characters.
+    protocol_text = G2C_FILE.sub(lambda match: 'file' + match[0][3:], value)
+    if not value or SENSITIVE.search(value) or AMBIGUOUS.search(protocol_text):
+        raise ReportRejected('sensitive_or_ambiguous')
+    if not path and patch_digests:
+        value = LONG_WORD.sub(
+            lambda match: 'otisk z manifestu' if match[0] in patch_digests else match[0],
+            value)
+    if LONG_WORD.search(value) and not helper_path:
+        raise ReportRejected('long_word')
     # Escaping is defense in depth after rejecting multiline/protocol syntax.
     return re.sub(r'([\\`*_{}\[\]()#+.!|>-])', r'\\\1', html.escape(value))
 
@@ -99,17 +120,19 @@ def read_report(path):
     with os.fdopen(fd, 'rb') as f:
         st = os.fstat(f.fileno())
         if (not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid()
-                or st.st_mode & 0o077 or st.st_nlink != 1 or st.st_size > MAX_REPORT):
-            raise ValueError('report_file')
+                or st.st_mode & 0o077 or st.st_nlink != 1):
+            raise ReportRejected('report_file')
+        if st.st_size > MAX_REPORT:
+            raise ReportRejected('report_size')
         raw = f.read(MAX_REPORT + 1)
     if len(raw) > MAX_REPORT:
-        raise ValueError('report_size')
+        raise ReportRejected('report_size')
 
     def unique(pairs):
         result = {}
         for k, v in pairs:
             if k in result:
-                raise ValueError('duplicate_field')
+                raise ReportRejected('duplicate_field')
             result[k] = v
         return result
     return json.loads(raw.decode('utf-8'), object_pairs_hook=unique)
@@ -136,35 +159,48 @@ def render(job, report_path=None):
             return fallback, 'missing_report'
         obj = read_report(report_path)
         if not isinstance(obj, dict) or set(obj) != set(FIELDS) | {'issue', 'request_sha256', 'run_nonce'}:
-            raise ValueError('schema')
+            raise ReportRejected('schema')
         if (type(obj['issue']) is not int or obj['issue'] != job['number']
                 or obj['request_sha256'] != job['digest'] or obj['run_nonce'] != job['handoff_nonce']):
-            raise ValueError('identity')
-        if any(not isinstance(obj[k], list) or len(obj[k]) > 8 for k in FIELDS):
-            raise ValueError('lists')
+            raise ReportRejected('identity')
+        for key in FIELDS:
+            if not isinstance(obj[key], list) or len(obj[key]) > 8:
+                raise ReportRejected(f'list_size:{key}')
         if job['mode'] == 'read-only' and obj['files']:
-            raise ValueError('readonly_changes')
+            raise ReportRejected('readonly_changes:files')
         if not obj['implemented']:
-            raise ValueError('empty_report')
+            raise ReportRejected('empty_report:implemented')
+        # These are the Worker-pinned attachment metadata from the claim.
+        # Never source digest exceptions from the model report.
+        patch_digests = {patch['sha256'] for patch in job.get('patches', ())
+                         if PATCH_DIGEST.fullmatch(patch['sha256'])}
         parts = [header, 'Zdroj detailu: strukturovaný report Codexu; nezávisle neověřen.\n', outcome]
         for key, label in zip(FIELDS, ('Provedeno', 'Změněné soubory', 'Testy',
                                       'Omezení', 'Další krok')):
             parts.append(label + ':\n')
             values = []
-            for value in obj[key]:
-                if key == 'tests':
-                    if (not isinstance(value, dict) or set(value) != {'name', 'status'}
-                            or value['status'] not in ('PASS', 'FAIL', 'NOT RUN')):
-                        raise ValueError('tests')
-                    values.append(safe_text(value['name']) + ': ' + value['status'])
-                else:
-                    values.append(safe_text(value, path=key == 'files'))
+            for index, value in enumerate(obj[key]):
+                try:
+                    if key == 'tests':
+                        if (not isinstance(value, dict) or set(value) != {'name', 'status'}
+                                or value['status'] not in ('PASS', 'FAIL', 'NOT RUN')):
+                            raise ReportRejected('test_schema')
+                        values.append(safe_text(value['name']) + ': ' + value['status'])
+                    else:
+                        values.append(safe_text(value, path=key == 'files',
+                                                patch_digests=patch_digests))
+                except ReportRejected as exc:
+                    raise ReportRejected(f'{exc}:{key}:{index}') from None
             parts.extend('- ' + v + '\n' for v in values)
             if not values:
                 parts.append('- Žádné dle reportu.\n' if key == 'files' else '- Neuvedeno.\n')
         body = ''.join(parts) + marker(job)
         if len(body.encode('utf-8')) > MAX_HANDOFF:
-            raise ValueError('comment_size')
+            raise ReportRejected('comment_size')
         return body, 'structured_report'
-    except (OSError, ValueError, TypeError, KeyError, RecursionError):
-        return fallback, 'report_rejected'
+    except ReportRejected as exc:
+        return fallback, f'report_rejected:{exc}'
+    except OSError:
+        return fallback, 'report_rejected:report_open'
+    except (ValueError, TypeError, KeyError, RecursionError):
+        return fallback, 'report_rejected:report_format'

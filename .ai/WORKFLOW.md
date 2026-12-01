@@ -6,7 +6,7 @@ The binding policy is versioned in [`templates/POLICY_APPROVAL_V2.md`](templates
 
 Before **any as-yet-unapproved** source, configuration, rules, workflow or documentation change, present the precise scope, affected files, impacts and unchanged areas for the user's validation and approval. Apply approval only to that scope; request approval again for material new work. Documentation must describe observed and tested behavior accurately. Previously approved routine handoff writes or diagnostic recording do not require repeated approval within their approved limits. No automatic commit or push.
 
-An explicit local `gpt2codex workspace sync-policy --id gpt2codex` installs new approved policy blocks into an existing `project_dir/.ai/CODEX_GLOBAL.md` after validating known managed blocks. It preserves external user text and refuses unknown managed-block edits; `workspace ensure` does not silently upgrade policy. The integration remains local CLI-only until MCP approvals are separately implemented.
+An explicit local `gpt2codex workspace sync-policy --id gpt2codex` installs new approved policy blocks into an existing `project_dir/.ai/CODEX_GLOBAL.md` after validating the known V1, V2 and V3 managed blocks. V3 takes precedence over the old workspace examples. It preserves external user text and refuses unknown managed-block edits; `workspace ensure` does not silently upgrade policy. The integration remains local CLI-only until MCP approvals are separately implemented.
 
 
 ## Approval-first workflow
@@ -44,25 +44,23 @@ For this repository, the requested Git identity is `pitriss` with its GitHub nor
 A configurable `project_dir` contains the shared `.ai/` rules directory and
 independent Git checkouts. The bridge owns any authorized bootstrap activity:
 cloning, local Git identity, context installation and verified volatile links.
-Codex is informed of the rules but never creates or repairs the links itself.
-
-Workspace layout after separately approved initialization:
-
-- `.tmp -> /tmp/<project_id>/tmp` for disposable files.
-- `.log -> /tmp/<project_id>/log` for transient logs.
+Codex uses the existing project-relative `.tmp/`, `.log/` and, when needed
+for attachments, `.patches/`. Use them directly. If a required path or
+operation fails, stop immediately and report the specific error. Codex does
+not inspect targets, preflight, redirect, provision, repair or request setup.
+Approved work files and subdirectories can be created within those paths.
+Never automatically delete patches.
 
 The P0-D registry only reads config and allowlisted text, lists session metadata,
 and previews names. It does not alter project checkouts or install shared rules.
 
 ## Managed Workspace operations
 
-For a newly registered project, call the Rust bridge's local
-`workspace bootstrap` command. The bridge configures project registry,
-Git identity and volatile work areas, then reports readiness. Codex reads the
-status and the `.ai/` rules; it must never initialize these assets itself.
-`workspace ensure` may be used later to restore missing working directories,
-without replacing conflicting symlinks or context files. Tests and logs should
-use `.log/` once the workspace is ready; disposable artifacts use `.tmp/`.
+For a newly registered project, the operator runs the local bridge
+`workspace bootstrap` command. The bridge configures the project registry,
+Git identity and work areas under the configured storage base, with `/tmp`
+as the default fallback. The operator can later run `workspace ensure` to
+restore missing infrastructure. The bridge rejects conflicting paths.
 
 ## Existing project adoption (P0-F)
 

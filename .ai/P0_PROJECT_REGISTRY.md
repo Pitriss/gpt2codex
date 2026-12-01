@@ -93,18 +93,12 @@ rules also do not grant executable permissions.
 
 ## Agreed bootstrap convention, deferred from P0-D
 
-The eventual approved Workspace Manager will own project creation and validate
-or create exactly these symlinks:
-
-```text
-project/.tmp -> /tmp/<project_id>/tmp
-project/.log -> /tmp/<project_id>/log
-```
-
-It will validate ownership of `/tmp/<project_id>` and safely create private
-subdirectories. A conflicting preexisting path fails closed. Changes to `.git`
-ignore/exclude also belong to that separately authorized write phase. Codex
-will be **informed** through Markdown but will not create/repair the layout.
+The Workspace Manager owns creation and validation of `.tmp/`, `.log/` and
+`.patches/` under the configured storage base, with `/tmp` as the default
+fallback. Changes to local Git excludes belong to that authorized write phase.
+Codex uses existing project-relative paths without probing or repairing them.
+If a required path or operation fails, Codex stops and reports the error.
+Only attachment work requires `.patches/`. Never automatically delete patches.
 
 The shared rules live in `project_dir/.ai/`, and templates for a future managed
 installation live in `.ai/templates/` of this repository (template version in

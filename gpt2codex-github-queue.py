@@ -1,8 +1,27 @@
 #!/usr/bin/env python3
 """Local GitHub Issues inbox for gpt2codex. No remote shell or session injection.
 
-An issue is only a REQUEST. Execution always requires local, digest-bound,
-interactive approval and runs via a separate non-interactive Codex process.
+An issue is only a REQUEST. Execution requires digest-bound local approval:
+interactive by default, or an explicitly configured per-project preapproval.
+Tasks run via a separate non-interactive Codex process.
+
+With the project-screen canary enabled, valid manual and preapproved jobs
+prepare a registered project's idle anchor before claim. The Worker reuses a
+ready anchor, records an independently verified anchor-only screen, or asks
+the current Rust bridge to start one. Recovery archives only a verified dead
+predecessor. Busy projects keep their approval and retry on normal polling.
+
+Host smoke (operator only): use an already registered, ready test project
+without active Codex or an unresolved Queue claim. Confirm 'screen status
+--id PROJECT' reports not_registered with the same registry as the updated
+Worker and bridge. Poll a new read-only test Issue, then approve it locally for
+project-screen or use the existing project-screen preapproval policy.
+Let watch dispatch it without a manual screen start or project-prepare-anchor.
+In .log/github-queue/worker-events.jsonl check anchor_prepared before claimed
+and one turn_completed. Verify the idle anchor with 'project-ready PROJECT'.
+
+Isolated host socket check from the repository root:
+TMPDIR="$PWD/.tmp" python3 -B tests/unit/gpt2codex-project-canary-test.py CanaryTests.test_unix_peer_pid_is_verified
 """
 import argparse
 import contextlib
@@ -19,6 +38,7 @@ import stat
 import subprocess
 import sys
 import time
+import tempfile
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -27,18 +47,27 @@ import uuid
 sys.dont_write_bytecode = True
 import gpt2codex_queue_handoff as handoff
 import gpt2codex_queue_dispatch as dispatch
-from gpt2codex_queue_codex import git_check_options
+import gpt2codex_queue_patches as patches
+import gpt2codex_queue_rules as rules
+from gpt2codex_queue_codex import (codex_options, git_check_options, legacy_write_options,
+                                   normalize_sandbox, sandbox_allows_mode, sandbox_snapshot)
 
 VERSION = 1
 MAX_RESPONSE = 8 * 1024 * 1024
 MAX_TASK = 12000
 MAX_SUMMARY = 12000
 MAX_ISSUES_PAGES = 20
+MIN_POLL_INTERVAL = 20
 API = "https://api.github.com"
 TITLE_PREFIX = "[g2c] "
+# Older workers must not mistake a preapproval for an ordinary approval.
+# Retain the same dispatcher, but use a distinct durable admission state.
+APPROVED_STATES = ('approved', 'approved-screen', 'approved-project-screen', 'preapproved')
 FORM_RE = re.compile(
     r"\A### Projekt\s*\n\s*([^\n]+)\s*\n+"
     r"### (?:Rezim|Re\u017eim)\s*\n\s*([^\n]+)\s*\n+"
+    r"(?:### (?:Schvaleni|Schv\u00e1len\u00ed)\s*\n\s*(preapproved)\s*\n+)?"
+    r"(?:### (?:Prilohy|Přílohy)[ \t]*\n([\s\S]*?)\n)?"
     r"### (?:Zadani|Zad\u00e1n\u00ed)\s*\n([\s\S]*)\Z"
 )
 
@@ -99,10 +128,20 @@ def config_default(repo):
     }
 
 
-def load_config(filename):
-    path = secure_private_file(filename)
-    with path.open(encoding="utf-8") as f:
-        cfg = json.load(f)
+def unique_object(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise QueueError('Duplicate local config key')
+        result[key] = value
+    return result
+
+
+def decode_config(raw):
+    try:
+        cfg = json.loads(raw.decode('utf-8'), object_pairs_hook=unique_object)
+    except (ValueError, UnicodeError):
+        raise QueueError('Invalid local config JSON') from None
     if type(cfg) is not dict or cfg.get("version") != VERSION:
         raise QueueError("Config version invalid")
     if not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", cfg.get("repository", "")):
@@ -131,7 +170,291 @@ def load_config(filename):
     if cfg.get('project_parallel_canary') is True and cfg.get('project_screen_canary') is not True:
         raise QueueError('Parallel canary requires project_screen_canary=true')
     parallel_capacity(cfg)
+    if '_preapproval_config_path' in cfg:
+        raise QueueError('Reserved runtime config key')
+    validate_preapproved_projects(cfg)
+    opt_in = cfg.get('patch_attachments_projects', {})
+    if (type(opt_in) is not dict or
+            any(project not in roots or type(enabled) is not bool for project, enabled in opt_in.items())):
+        raise QueueError('Invalid patch_attachments_projects policy')
     return cfg
+
+
+def load_config(filename):
+    return decode_config(secure_private_file(filename).read_bytes())
+
+
+POLICY_KEYS = {'preapproved_projects', 'patch_attachments_projects', '_preapproval_config_path'}
+
+
+def current_policy(cfg):
+    path = cfg.get('_preapproval_config_path')
+    current = load_config(path) if path is not None else cfg
+    if ({k: v for k, v in current.items() if k not in POLICY_KEYS}
+            != {k: v for k, v in cfg.items() if k not in POLICY_KEYS}):
+        raise QueueError('Static queue configuration changed; reload the Worker')
+    return current
+
+
+def require_patch_permission(cfg, item):
+    if item['mode'] != 'workspace-write':
+        raise QueueError('Patch attachments require workspace-write')
+    current = current_policy(cfg)
+    if current.get('patch_attachments_projects', {}).get(item['project']) is not True:
+        raise QueueError('Patch attachments disabled for this project')
+
+
+@contextlib.contextmanager
+def policy_lease(filename, *, exclusive=False):
+    if filename is None:
+        yield
+        return
+    parent = Path(filename).expanduser().parent
+    fd = os.open(parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH)
+        yield fd
+    finally:
+        os.close(fd)
+
+
+class PermissionConflict(QueueError):
+    pass
+
+
+class PermissionRecoveryRequired(QueueError):
+    pass
+
+
+def exchange_policy_files(first, second):
+    # Keep the displaced inode available for revision verification and
+    # rollback, including when an editor does not take the Queue lock.
+    import ctypes
+
+    rename = ctypes.CDLL(None, use_errno=True).renameat2
+    rename.argtypes = (ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint)
+    if rename(-100, os.fsencode(first), -100, os.fsencode(second), 2) != 0:  # AT_FDCWD, RENAME_EXCHANGE
+        error = ctypes.get_errno()
+        raise OSError(error, os.strerror(error))
+
+
+def project_permission_settings(filename, project, setting=None, revision=None):
+    return permission_settings(filename, project, setting, revision, patch_only=False)
+
+
+def patch_permission_settings(filename, project, setting=None, revision=None):
+    return permission_settings(filename, project, setting, revision, patch_only=True)
+
+
+def permission_settings(filename, project, setting, revision, *, patch_only):
+    from gpt2codex_queue_project import registry_config, registered_metadata
+
+    path = Path(filename).expanduser()
+    with policy_lease(path, exclusive=setting is not None) as directory:
+        def identity(info):
+            return (info.st_dev, info.st_ino, info.st_mode, info.st_uid, info.st_gid,
+                    info.st_mtime_ns, info.st_size)
+
+        def snapshot(source):
+            with os.fdopen(os.open(source, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), 'rb') as stream:
+                before = os.fstat(stream.fileno())
+                if (not stat.S_ISREG(before.st_mode) or before.st_uid != os.getuid()
+                        or before.st_mode & 0o077 or before.st_size > 65536):
+                    raise QueueError('Invalid private queue config')
+                raw = stream.read(65537)
+                after = os.fstat(stream.fileno())
+                if (identity(before) != identity(after) or before.st_ctime_ns != after.st_ctime_ns
+                        or len(raw) > 65536):
+                    raise PermissionConflict('Queue config changed while reading')
+                return raw, before
+
+        raw, before = snapshot(path)
+        cfg = decode_config(raw)
+        stamp = hashlib.sha256(raw).hexdigest()
+        if project not in cfg['project_roots']:
+            raise QueueError('Project is outside the queue allowlist')
+        stored = cfg.get('preapproved_projects', {}).get(project, {})
+        preapproval = stored.get('enabled', False)
+        patch = cfg.get('patch_attachments_projects', {}).get(project, False)
+        sandbox = normalize_sandbox(stored.get('sandbox', {}))
+        if setting is not None:
+            if revision != stamp:
+                raise PermissionConflict('Queue config changed; reload project permissions')
+            if patch_only:
+                wanted_patch = setting
+                wanted_preapproval, wanted_sandbox = preapproval, sandbox
+            else:
+                if (type(setting) is not dict or set(setting) != {'preapproval', 'patch', 'sandbox'}
+                        or type(setting['preapproval']) is not bool or type(setting['patch']) is not bool):
+                    raise QueueError('Invalid project permissions')
+                wanted_preapproval, wanted_patch = setting['preapproval'], setting['patch']
+                try:
+                    wanted_sandbox = normalize_sandbox(setting['sandbox'])
+                except (ValueError, TypeError, UnicodeError) as exc:
+                    raise QueueError(str(exc)) from None
+                if (wanted_preapproval, wanted_patch, wanted_sandbox) == (preapproval, patch, sandbox):
+                    return {'preapproval': preapproval, 'patch': patch, 'sandbox': sandbox, 'revision': stamp}
+            if ((wanted_patch and (patch_only or not patch))
+                    or (wanted_preapproval and not preapproval)):
+                cli = cfg.get('bridge_cli') or shutil.which('gpt2codex')
+                if not cli:
+                    raise QueueError('Rust bridge CLI unavailable')
+                try:
+                    registered_metadata(cli, registry_config(cfg), project, cfg['project_roots'][project])
+                except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):
+                    raise QueueError('Project is not registered at the allowlisted root') from None
+            if wanted_patch != patch or patch_only:
+                cfg.setdefault('patch_attachments_projects', {})[project] = wanted_patch
+            if wanted_preapproval != preapproval or wanted_sandbox != sandbox:
+                updated = {**stored, 'enabled': wanted_preapproval}
+                if wanted_sandbox != sandbox:
+                    updated['sandbox'] = wanted_sandbox
+                cfg.setdefault('preapproved_projects', {})[project] = updated
+            replacement = (json.dumps(cfg, ensure_ascii=False, indent=2) + '\n').encode('utf-8')
+            if len(replacement) > 65536:
+                raise QueueError('Updated queue config would exceed its size limit')
+            decode_config(replacement)
+            fd, staged = tempfile.mkstemp(dir=path.parent, prefix='.queue-config-')
+            keep_staged = False
+            try:
+                with os.fdopen(fd, 'wb') as stream:
+                    if os.fstat(stream.fileno()).st_gid != before.st_gid:
+                        os.fchown(stream.fileno(), -1, before.st_gid)
+                    os.fchmod(stream.fileno(), stat.S_IMODE(before.st_mode))
+                    stream.write(replacement)
+                    stream.flush()
+                    os.fsync(stream.fileno())
+                    staged_info = os.fstat(stream.fileno())
+                latest, info = snapshot(path)
+                if (latest != raw or identity(info) != identity(before)
+                        or info.st_ctime_ns != before.st_ctime_ns):
+                    raise PermissionConflict('Queue config changed while saving')
+                exchange_policy_files(staged, path)
+                try:
+                    try:
+                        displaced, info = snapshot(staged)
+                    except (OSError, QueueError):
+                        raise PermissionConflict('Queue config changed while saving') from None
+                    # Linux can update ctime during exchange. Compare the
+                    # remaining metadata and the complete displaced content.
+                    if displaced != raw or identity(info) != identity(before):
+                        raise PermissionConflict('Queue config changed while saving')
+                    os.fsync(directory)
+                except (OSError, PermissionConflict):
+                    try:
+                        if identity(path.lstat()) != identity(staged_info):
+                            raise PermissionConflict('Queue config edited during rollback')
+                        exchange_policy_files(staged, path)
+                        if identity(Path(staged).lstat()) != identity(staged_info):
+                            raise PermissionConflict('Queue config edited during rollback')
+                        os.fsync(directory)
+                    except (OSError, PermissionConflict):
+                        keep_staged = True
+                        raise PermissionRecoveryRequired(
+                            'Queue config changed or storage failed during rollback; inspect the private staged copy'
+                        ) from None
+                    raise
+            finally:
+                if not keep_staged:
+                    Path(staged).unlink(missing_ok=True)
+            stamp = hashlib.sha256(replacement).hexdigest()
+            preapproval, patch, sandbox = wanted_preapproval, wanted_patch, wanted_sandbox
+        if patch_only:
+            return {'enabled': patch, 'revision': stamp}
+        return {'preapproval': preapproval, 'patch': patch, 'sandbox': sandbox, 'revision': stamp}
+
+
+
+def validate_preapproved_projects(cfg):
+    projects = cfg.get('preapproved_projects', {})
+    if type(projects) is not dict:
+        raise QueueError('preapproved_projects must be an object')
+    for project, policy in projects.items():
+        if (project not in cfg['project_roots'] or type(policy) is not dict
+                or set(policy) - {'enabled', 'sandbox'} or type(policy.get('enabled')) is not bool):
+            raise QueueError('Invalid project preapproval policy')
+        try:
+            normalize_sandbox(policy.get('sandbox', {}))
+        except (ValueError, TypeError, UnicodeError) as exc:
+            raise QueueError(f'Invalid sandbox policy for {project}: {exc}') from None
+
+
+def managed_storage(cfg, item, root):
+    from gpt2codex_queue_project import workspace_binding
+
+    try:
+        return workspace_binding(cfg, item['project'], root)
+    except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
+        raise QueueError(f'Managed Queue storage validation failed: {exc}') from None
+
+
+def preapproval_snapshot(cfg, item, *, report_storage_error=False):
+    """Only the local, current policy may grant preapproval. Never trust task text."""
+    if item.get('preapproved_requested') is not True:
+        return None
+    try:
+        path = cfg.get('_preapproval_config_path')
+        current = current_policy(cfg)
+        if 'patch_refs' in item:
+            require_patch_permission(cfg, item)
+            if (not item.get('patches') or item.get('patch_block')
+                    or not all(ref['expected_sha256'] for ref in item['patch_refs'])):
+                return None
+        validate_preapproved_projects(current)
+        project = item['project']
+        policy = current.get('preapproved_projects', {}).get(project, {})
+        if policy.get('enabled') is not True:
+            return None
+        if (item['author'].casefold() not in {a.casefold() for a in current['allowed_authors']}
+                or item['mode'] not in ('read-only', 'workspace-write')):
+            return None
+        protected = [str(Path.home() / '.local/state/gpt2codex/github-queue')]
+        if path is not None:
+            protected.append(str(path))
+        else:
+            protected.append(str(default_config_path()))
+        if 'token_file' in current:
+            protected.append(str(Path(current['token_file']).expanduser()))
+        # Do not let an additional writable grant modify the local policy or
+        # native user rules. This affects model tool access, not Unix modes.
+        codex_home = Path(os.environ.get('CODEX_HOME') or Path.home() / '.codex')
+        if not codex_home.is_absolute():
+            return None
+        protected.extend(str(codex_home / name) for name in ('config.toml', 'rules', 'auth.json'))
+        sandbox = sandbox_snapshot(policy.get('sandbox', {}), protected)
+        if not sandbox_allows_mode(sandbox, item['mode']):
+            return None
+        root = secure_project_dir(current['project_roots'][project])
+        snapshot = {'project': project, 'root': root,
+                    'id': item['id'], 'digest': item['digest'], 'mode': item['mode'],
+                    'backend': execution_backend(current), 'worker_host': current['worker_hostname'],
+                    'codex_bin': current['codex_bin'], 'sandbox': sandbox}
+    except (QueueError, OSError, ValueError, RuntimeError, TypeError, KeyError, AttributeError):
+        # Missing, invalid or changed local configuration never authorizes a task.
+        return None
+    if item['mode'] == 'workspace-write':
+        try:
+            snapshot['workspace_binding'] = managed_storage(current, item, root)
+        except QueueError as exc:
+            if report_storage_error:
+                print(f"BLOCKED #{item['number']}: {exc}", file=sys.stderr)
+            return None
+    return snapshot
+
+
+def preapproval_matches(cfg, job, *, report_storage_error=False):
+    if job.get('status') != 'preapproved':
+        return 'preapproval' not in job
+    snapshot = preapproval_snapshot(cfg, job, report_storage_error=report_storage_error)
+    return (snapshot is not None and job.get('preapproval') == snapshot
+            and job.get('backend') == snapshot['backend']
+            and job.get('worker_host') == snapshot['worker_host'])
+
+
+def revoke_preapproval(job):
+    job['status'] = 'pending'
+    for key in ('preapproval', 'workspace_binding', 'backend', 'worker_host', 'block'):
+        job.pop(key, None)
 
 
 def parallel_capacity(cfg):
@@ -155,7 +478,7 @@ def execution_backend(cfg):
 def require_runnable_backend(backend, cfg=None):
     if backend == "project-screen":
         # Deliberate local canary: requires an extra explicit private setting,
-        # a registered screen and an operator-prepared non-Codex anchor.
+        # a registered project and a verified non-Codex anchor.
         # This is NOT the still-disabled Rust production supervisor.
         if cfg is None or cfg.get("project_screen_canary") is not True:
             raise QueueError("project-screen canary not enabled in private config")
@@ -176,6 +499,11 @@ def approved_backend(job):
     backend must agree with the status that was approved; no conversion.
     """
     status = job.get("status")
+    if status == 'preapproved':
+        backend = job.get('backend')
+        if backend not in ('exec', 'screen', 'project-screen'):
+            raise QueueError('Preapproval backend missing or invalid')
+        return backend
     state_to_backend = {"approved": "exec", "approved-screen": "screen",
                         "approved-project-screen": "project-screen"}
     if status not in state_to_backend:
@@ -186,6 +514,11 @@ def approved_backend(job):
     return backend
 
 
+def is_project_approval(job):
+    return (job.get('status') == 'approved-project-screen'
+            or (job.get('status') == 'preapproved' and job.get('backend') == 'project-screen'))
+
+
 def read_token(cfg):
     with secure_private_file(cfg["token_file"]).open(encoding="utf-8") as f:
         token = f.read().strip()
@@ -194,15 +527,20 @@ def read_token(cfg):
     return token
 
 
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
 class GitHub:
     def __init__(self, token, repo):
         self.token, self.repo = token, repo
 
-    def request(self, method, path, payload=None):
+    def request(self, method, path, payload=None, *, patch_kind=None):
         headers = {
             "Accept": "application/vnd.github+json",
             "Authorization": f"Bearer {self.token}",
-            "X-GitHub-Api-Version": "2022-11-28",
+            "X-GitHub-Api-Version": "2026-03-10" if patch_kind == "artifact" else "2022-11-28",
             "User-Agent": "gpt2codex-github-queue/1",
         }
         data = None
@@ -211,12 +549,22 @@ class GitHub:
             headers["Content-Type"] = "application/json"
         req = urllib.request.Request(API + path, data=data, headers=headers, method=method)
         try:
-            with urllib.request.urlopen(req, timeout=20) as res:
-                raw = res.read(MAX_RESPONSE + 1)
-                if len(raw) > MAX_RESPONSE:
+            if patch_kind:
+                open_response = urllib.request.build_opener(NoRedirect()).open
+                limit = patches.MAX_SOURCE_RESPONSE
+            else:
+                open_response = urllib.request.urlopen
+                limit = MAX_RESPONSE
+            with open_response(req, timeout=20) as res:
+                raw = res.read(limit + 1)
+                if len(raw) > limit:
                     raise QueueError("GitHub response too large")
                 return json.loads(raw) if raw else None
         except urllib.error.HTTPError as exc:
+            if patch_kind:
+                hint = ('; Issue Artifacts preview may be unavailable' if patch_kind == 'artifact'
+                        and exc.code in (404, 410, 503) else '')
+                raise QueueError(f'GitHub patch source unavailable (HTTP {exc.code}){hint}') from None
             if method == "POST" and exc.code in (400, 401, 403, 404, 405, 410, 422, 429):
                 raise PostRejected(f"GitHub rejected POST: HTTP {exc.code}") from None
             raise QueueError(f"GitHub HTTP {exc.code}; check repo access/token permissions") from None
@@ -225,8 +573,9 @@ class GitHub:
 
     def validate_repo(self):
         value = self.request("GET", f"/repos/{self.repo}")
-        if (not value.get("private") or value.get("archived") or
-                not value.get("has_issues") or value.get("full_name", "").casefold() != self.repo.casefold()):
+        if (not isinstance(value, dict) or value.get("private") is not True
+                or value.get("archived") is not False or value.get("has_issues") is not True
+                or str(value.get("full_name", "")).casefold() != self.repo.casefold()):
             raise QueueError("Queue repository MUST be private, active, and have Issues enabled")
 
     def issues(self):
@@ -242,6 +591,15 @@ class GitHub:
 
     def issue(self, number):
         return self.request("GET", f"/repos/{self.repo}/issues/{number}")
+
+    def patch_source(self, issue, kind, number):
+        if kind == 'artifact':
+            path = f'/issues/{issue}/artifacts/{number}?per_page=1'
+        elif kind == 'comment':
+            path = f'/issues/comments/{number}'
+        else:
+            raise QueueError('Unknown GitHub patch source')
+        return self.request('GET', f'/repos/{self.repo}{path}', patch_kind=kind)
 
     def comment(self, number, body):
         self.request("POST", f"/repos/{self.repo}/issues/{number}/comments", {"body": body})
@@ -271,37 +629,88 @@ def parse_issue(issue, cfg):
         return None
     if issue.get("state") != "open" or not str(issue.get("title", "")).startswith(TITLE_PREFIX):
         return None
-    login = (issue.get("user") or {}).get("login", "")
-    if login.casefold() not in {x.casefold() for x in cfg["allowed_authors"]}:
+    author = issue.get("user")
+    login = author.get("login") if isinstance(author, dict) else None
+    if not isinstance(login, str) or login.casefold() not in {x.casefold() for x in cfg["allowed_authors"]}:
         return None
     text = issue.get("body")
-    if not isinstance(text, str) or len(text.encode("utf-8")) > MAX_TASK + 1024:
+    try:
+        if not isinstance(text, str) or len(text.encode("utf-8")) > MAX_TASK + 1024:
+            return None
+    except UnicodeError:
         return None
     match = FORM_RE.fullmatch(text.strip() + "\n")
     if not match:
         return None
-    project, mode, task = (x.strip() for x in match.groups())
+    project, mode, approval, manifest, task = match.groups()
+    project, mode, task = project.strip(), mode.strip(), task.strip()
     if project not in cfg["project_roots"] or mode not in ("read-only", "workspace-write"):
         return None
     if not task or task == "No response" or len(task.encode("utf-8")) > MAX_TASK or "\0" in task:
         return None
     number, issue_id = issue.get("number"), issue.get("id")
-    if type(number) is not int or type(issue_id) is not int:
+    if type(number) is not int or number <= 0 or type(issue_id) is not int or issue_id <= 0:
         return None
     canonical = json.dumps({"issue_id": issue_id, "number": number,
                              "author": login, "title": issue["title"],
                              "body": text, "repository": cfg["repository"]},
                            sort_keys=True, ensure_ascii=False, separators=(",", ":"))
     digest = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
-    return {"number": number, "id": issue_id, "title": issue["title"],
+    item = {"number": number, "id": issue_id, "title": issue["title"],
             "author": login, "project": project, "mode": mode,
             "task": task, "digest": digest}
+    if approval == 'preapproved':
+        item['preapproved_requested'] = True
+    if manifest is not None:
+        try:
+            item['patch_refs'] = patches.parse_manifest(manifest.strip('\r\n'))
+        except patches.PatchError as exc:
+            item['patch_refs'] = []
+            item['patch_block'] = str(exc)
+    return item
+
+
+def remote_item(api, issue, cfg, *, keep_blocked=False):
+    item = parse_issue(issue, cfg)
+    if not item or 'patch_refs' not in item:
+        return item
+    try:
+        if 'patch_block' in item:
+            raise QueueError(item['patch_block'])
+        require_patch_permission(cfg, item)
+        if (getattr(api, 'repo', cfg['repository']).casefold() != cfg['repository'].casefold()
+                or str(issue.get('repository_url', '')).casefold() !=
+                f"{API}/repos/{cfg['repository']}".casefold()):
+            raise QueueError('Attachment issue is outside the configured queue repository')
+        binding = patches.storage_binding(cfg, item)
+        metadata, payloads = [], []
+        for ref in item['patch_refs']:
+            require_patch_permission(cfg, item)
+            patch, data = patches.fetch(api, cfg, item, ref)
+            if any(known['name'].casefold() == patch['name'].casefold() for known in metadata):
+                raise QueueError('Duplicate patch filename')
+            metadata.append(patch)
+            payloads.append(data)
+        require_patch_permission(cfg, item)
+        item['patches'] = metadata
+        item['_patch_payloads'] = payloads
+        item['_patch_binding'] = binding
+        item['digest'] = hashlib.sha256(json.dumps(
+            [item['digest'], binding, metadata], sort_keys=True, separators=(',', ':')
+        ).encode('utf-8')).hexdigest()
+    except (QueueError, patches.PatchError, OSError, RuntimeError, ValueError,
+            subprocess.SubprocessError) as exc:
+        reason = str(exc) if isinstance(exc, (QueueError, patches.PatchError)) else 'Patch workspace or configuration unavailable'
+        if not keep_blocked:
+            raise QueueError(reason) from None
+        item['patch_block'] = reason
+    return item
 
 
 EVENT_NAMES = frozenset(("poll", "approved", "claimed", "screen_started",
                          "turn_started", "turn_completed", "handoff_published",
                          "failed", "worker_started", "poll_failed", "blocked", "unknown",
-                         "launch_started", "anchor_recovered"))
+                         "launch_started", "anchor_prepared", "anchor_recovered"))
 EVENT_MAX_BYTES = 1024 * 1024
 
 
@@ -433,34 +842,79 @@ class Store:
 
 
 def compact(item):
-    return {k: item[k] for k in ("number", "id", "title", "author", "project", "mode", "digest")}
+    result = {k: item[k] for k in ("number", "id", "title", "author", "project", "mode", "digest")}
+    if item.get('preapproved_requested') is True:
+        result['preapproved_requested'] = True
+    for key in ('patch_refs', 'patches', 'patch_block'):
+        if key in item:
+            result[key] = item[key]
+    return result
 
 
 def scan(api, store, cfg):
     api.validate_repo()
-    issues = list(api.issues())
+    items = []
+    for issue in api.issues():
+        item = remote_item(api, issue, cfg, keep_blocked=True)
+        if item:
+            items.append(compact(item))
     added = []
+    automatic = {}
+    revoked = []
     with store.lock():
         state = store.load()
-        for issue in issues:
-            item = parse_issue(issue, cfg)
-            if not item:
-                continue
+        for item in items:
             key = str(item["number"])
             old = state["jobs"].get(key)
             if old and old["id"] != item["id"]:
                 raise QueueError("Issue number identity changed")
             if not old:
-                state["jobs"][key] = {**compact(item), "status": "pending"}
+                job = {**item, "status": "pending"}
+                snapshot = preapproval_snapshot(cfg, item, report_storage_error=True)
+                if snapshot is not None:
+                    backend = snapshot['backend']
+                    try:
+                        require_runnable_backend(backend, cfg)
+                    except QueueError:
+                        snapshot = None
+                if snapshot is not None:
+                    job.update(preapproval=snapshot, backend=backend,
+                               worker_host=snapshot['worker_host'], status='preapproved')
+                    automatic[key] = (backend, item['mode'])
+                state["jobs"][key] = job
                 added.append(key)
+            elif old['status'] == 'pending' and ('patch_refs' in item or 'patch_refs' in old):
+                state['jobs'][key] = {**item, 'status': 'pending'}
+            elif old['status'] in APPROVED_STATES and 'patch_block' in item:
+                old['patch_block'] = item['patch_block']
+                if item['patch_block'] == 'Patch attachments disabled for this project':
+                    state['jobs'][key] = {**item, 'status': 'pending'}
             elif old["digest"] != item["digest"]:
                 if old["status"] == "pending":
-                    state["jobs"][key] = {**compact(item), "status": "pending"}
-                elif old["status"] in ("approved", "approved-screen", "approved-project-screen", "running"):
+                    state["jobs"][key] = {**item, "status": "pending"}
+                elif old["status"] in APPROVED_STATES or (
+                        old['status'] == 'running' and 'patch_refs' not in old and 'patch_refs' not in item):
                     old["status"] = "stale"
+            elif old['status'] in APPROVED_STATES:
+                old.pop('patch_block', None)
+        # An opt-out never stops running jobs or silently reauthorizes pending
+        # jobs. Revoked or previously ingested requests need manual approval.
+        for key, job in state['jobs'].items():
+            if (job.get('status') in APPROVED_STATES
+                    and not preapproval_matches(cfg, job, report_storage_error=True)):
+                revoke_preapproval(job)
+                automatic.pop(key, None)
+                revoked.append(key)
         store.save(state)
     for key in added:
-        print(f"NEW #{key} (local approval required)")
+        if key in automatic:
+            backend, mode = automatic[key]
+            worker_event(store, 'approved', int(key), backend, mode)
+            print(f"NEW #{key} (PREAPPROVED)")
+        else:
+            print(f"NEW #{key} (local approval required)")
+    for key in revoked:
+        print(f"PREAPPROVAL_REVOKED #{key}; local approval required")
     return added
 
 
@@ -471,8 +925,15 @@ def gui_list(store):
         data = []
         for job in jobs:
             row = {k: job.get(k) for k in ('number', 'status', 'project', 'mode', 'digest', 'title')}
+            if 'preapproval' in job:
+                row['approval_origin'] = 'preapproved'
+            if job.get('preapproved_requested') is True:
+                row['preapproved_requested'] = True
+            if job.get('status') == 'preapproved':
+                row['display_status'] = {'exec': 'approved', 'screen': 'approved-screen',
+                                         'project-screen': 'approved-project-screen'}.get(job.get('backend'), 'blocked')
             block = job.get('block')
-            if job.get('status') == 'approved-project-screen' and isinstance(block, dict):
+            if is_project_approval(job) and isinstance(block, dict):
                 row['display_status'] = 'blocked'
                 row['block'] = {k: block.get(k) for k in ('code', 'message', 'at')}
             if job.get('status') in ('running', 'unknown'):
@@ -529,17 +990,20 @@ def show_jobs(store, active_only=False):
         terminal = {"done", "failed", "rejected", "discarded"}
         values = [job for job in values if job["status"] not in terminal]
     for job in sorted(values, key=lambda a: a["number"]):
-        status = ('blocked' if job['status'] == 'approved-project-screen'
+        status = ('blocked' if is_project_approval(job)
                   and isinstance(job.get('block'), dict) else job['status'])
+        origin = ' [PREAPPROVED]' if 'preapproval' in job else ''
         print(f'#{job["number"]} {status:9} {job["project"]:14} '
-              f'{job["mode"]:15} {job["digest"][:12]} {job["title"][:70]}')
+              f'{job["mode"]:15} {job["digest"][:12]} {job["title"][:70]}{origin}')
     if not values:
         print("No active/pending queue requests" if active_only else "No accepted queue requests")
 
 
 def validated_remote(api, store, cfg, number, allowed_states):
     issue = api.issue(number)
-    item = parse_issue(issue, cfg)
+    if not isinstance(issue, dict) or issue.get('number') != number:
+        raise QueueError('Remote issue number mismatch')
+    item = remote_item(api, issue, cfg)
     if not item:
         raise QueueError("Remote issue invalid, closed, or untrusted")
     with store.lock():
@@ -557,9 +1021,18 @@ def show_item(item):
     print(f'Project: {item["project"]}')
     print(f'Mode:    {item["mode"]}')
     print(f'SHA256:  {item["digest"]}')
+    for attachment in item.get('patches', []):
+        print(f'Patch:   {attachment["name"]} SHA256={attachment["sha256"]}')
     print("--- TASK BEGIN ---")
     print(item["task"])
     print("--- TASK END ---")
+
+
+def workspace_for_approval(cfg, item):
+    if item['mode'] == 'workspace-write':
+        root = secure_project_dir(cfg['project_roots'][item['project']])
+        return managed_storage(cfg, item, root)
+    return None
 
 
 def approve(api, store, cfg, number, prefix, backend=None):
@@ -570,11 +1043,12 @@ def approve(api, store, cfg, number, prefix, backend=None):
         raise QueueError("Digest mismatch: use first 12+ characters shown by show")
     if not sys.stdin.isatty():
         raise QueueError("Approval requires a local interactive terminal")
+    binding = workspace_for_approval(cfg, item)
     show_item(item)
     if backend == "screen":
         print("Backend: screen (NEW task slot, same-thread TUI after exec completion)")
     elif backend == "project-screen":
-        print("Backend: project-screen CANARY (existing project screen, NO idle resume)")
+        print("Backend: project-screen CANARY (automatic anchor preparation, NO idle resume)")
     answer = input(f'For LOCAL approval type SCHVALUJI {number}: ')
     if answer != f"SCHVALUJI {number}":
         raise QueueError("Approval cancelled")
@@ -582,11 +1056,16 @@ def approve(api, store, cfg, number, prefix, backend=None):
     check = validated_remote(api, store, cfg, number, ("pending",))
     if check["digest"] != item["digest"]:
         raise QueueError("Issue changed during local approval")
+    if workspace_for_approval(cfg, check) != binding:
+        raise QueueError('Managed Queue storage changed during approval')
     with store.lock():
         state = store.load()
         job = state["jobs"].get(str(number))
         if not job or job["status"] != "pending" or job["digest"] != item["digest"]:
             raise QueueError("Local approval raced with another state change")
+        job.pop('preapproval', None)
+        if binding is not None:
+            job['workspace_binding'] = binding
         job["backend"] = backend
         job["worker_host"] = cfg["worker_hostname"]
         job["status"] = {"exec": "approved", "screen": "approved-screen",
@@ -600,22 +1079,32 @@ def approve(api, store, cfg, number, prefix, backend=None):
 def gui_detail(api, store, cfg, number):
     """JSON detail for a selected issue; approval identity stays remote-bound."""
     issue = api.issue(number)
-    if not isinstance(issue, dict):
+    if not isinstance(issue, dict) or issue.get('number') != number:
         raise QueueError("Remote issue unavailable")
     # Closed issues can be displayed too. They cannot be approved.
     check = dict(issue)
     check['state'] = 'open'
-    item = parse_issue(check, cfg)
+    if 'patch_refs' in (parse_issue(check, cfg) or {}):
+        api.validate_repo()
+    item = remote_item(api, check, cfg, keep_blocked=True)
     with store.lock():
         job = store.load()['jobs'].get(str(number))
     if not job:
         raise QueueError("Issue is not in local queue")
-    if not item or job['id'] != item['id'] or job['digest'] != item['digest']:
+    if not item or job['id'] != item['id']:
         raise QueueError("Remote Issue changed or invalid; refresh required")
+    if job['digest'] != item['digest']:
+        if 'patch_refs' not in item and 'patch_refs' not in job:
+            raise QueueError("Remote Issue changed or invalid; refresh required")
+        item.setdefault('patch_block', 'Patch approval identity changed; refresh Queue')
+    if 'patch_block' in item and 'patches' in job:
+        item['previous_patches'] = job['patches']
+    item = {key: value for key, value in item.items() if not key.startswith('_')}
     block = job.get('block') if isinstance(job.get('block'), dict) else None
     print(json.dumps({**item, 'status': job['status'],
                       'remote_state': issue.get('state'),
                       'approved_backend': job.get('backend'),
+                      'approval_origin': 'preapproved' if 'preapproval' in job else None,
                       'block': {k: block.get(k) for k in ('code', 'message', 'at')} if block else None,
                       'started_at': job.get('started_at'), 'finished_at': job.get('finished_at'),
                       'thread_id': job.get('thread_id'), 'screen_slot': job.get('screen_slot'),
@@ -636,15 +1125,21 @@ def gui_approve(api, store, cfg, number, digest, confirmation):
     item = validated_remote(api, store, cfg, number, ('pending',))
     if digest != item['digest']:
         raise QueueError('Issue SHA-256 changed; no approval')
+    binding = workspace_for_approval(cfg, item)
     # Re-fetch immediately before the durable local write.
     check = validated_remote(api, store, cfg, number, ('pending',))
     if check['digest'] != digest:
         raise QueueError('Issue changed during GUI approval')
+    if workspace_for_approval(cfg, check) != binding:
+        raise QueueError('Managed Queue storage changed during GUI approval')
     with store.lock():
         state = store.load()
         job = state['jobs'].get(str(number))
         if not job or job['status'] != 'pending' or job['digest'] != digest:
             raise QueueError('Local approval changed; refresh required')
+        job.pop('preapproval', None)
+        if binding is not None:
+            job['workspace_binding'] = binding
         job['backend'] = backend
         job['worker_host'] = cfg['worker_hostname']
         job['status'] = 'approved-project-screen'
@@ -666,7 +1161,7 @@ def operator_action(store, number, action, digest, confirmation):
     with store.lock():
         state = store.load()
         job = state['jobs'].get(str(number))
-        if (not job or job.get('status') != 'approved-project-screen'
+        if (not job or not is_project_approval(job)
                 or job.get('backend', 'project-screen') != 'project-screen'
                 or job.get('digest') != digest):
             raise QueueError('Only an unclaimed approved project-screen job may be changed')
@@ -686,12 +1181,34 @@ def _block_descriptor(message):
     # Fixed allowlisted categories only. Never persist raw exceptions, paths,
     # process environment, issue bodies or GitHub error responses.
     value = str(message)
-    if 'project_busy' in value or 'Earlier approved' in value:
-        return 'project_busy', 'Projekt je obsazen nebo čeká na starší úlohu.'
+    if value.startswith('Ověření projektových příkazových pravidel: '):
+        return 'native_rules_refused', 'Ověření příkazových pravidel selhalo. Otevři místní editor pravidel.'
+    if 'Earlier approved' in value:
+        return 'project_busy', 'Projekt čeká na starší schválenou úlohu.'
+    if 'project_busy' in value:
+        if 'unresolved project claim' in value.lower():
+            return 'project_busy', 'Projekt má dříve převzatou úlohu s neověřeným výsledkem.'
+        if 'Codex already running' in value:
+            return 'project_busy', 'V projektu běží jiná relace Codex.'
+        if 'reserved name' in value:
+            return 'project_busy', 'Vyhrazené jméno používá neověřený screen.'
+        if 'window' in value or 'another process' in value:
+            return 'project_busy', 'Projektový screen má aktivní nebo neověřené okno či proces.'
+        return 'project_busy', 'Projekt právě používá jiná úloha Queue.'
     if 'Unresolved' in value or 'unresolved' in value:
         return 'unresolved_claim', 'Existuje dříve převzatá úloha s neověřeným výsledkem.'
-    if 'Rust screen' in value and 'refused' in value or 'recovery' in value.lower():
+    if 'screen recover refused' in value or 'recovery review required' in value:
         return 'recovery_refused', 'Automatická obnova screen nebyla prokazatelně bezpečná.'
+    if any(reason in value for reason in ('identity unconfirmed', 'identity unverified',
+                                           'screen registry identity mismatch',
+                                           'screen server identity mismatch',
+                                           'screen status identity invalid',
+                                           'screen process generation/executable changed')):
+        return 'session_unverified', 'Identitu projektového screenu nelze ověřit.'
+    if 'Rust screen start refused' in value:
+        return 'preflight_refused', 'Bridge odmítl spuštění projektového screenu.'
+    if 'workspace is not ready' in value or 'Managed Queue storage' in value:
+        return 'environment_missing', 'Spravované úložiště nebo projektový workspace není připravený.'
     if value.startswith('project-screen preclaim refused:'):
         return 'preclaim_refused', 'Ověření projektu nebo binárek selhalo před převzetím úlohy.'
     if value.startswith('project-screen waiting:'):
@@ -706,10 +1223,10 @@ def _remember_block(store, number, backend, message):
     with store.lock():
         state = store.load()
         job = state['jobs'].get(str(number))
-        if not job or job.get('status') != 'approved-project-screen':
+        if not job or not is_project_approval(job):
             return
         old = job.get('block')
-        if isinstance(old, dict) and old.get('code') == code:
+        if isinstance(old, dict) and old.get('code') == code and old.get('message') == description:
             return
         job['block'] = {'code': code, 'message': description, 'at': int(time.time())}
         store.save(state)
@@ -719,8 +1236,7 @@ def reject(store, number):
     with store.lock():
         state = store.load()
         job = state["jobs"].get(str(number))
-        if not job or job["status"] not in ("pending", "approved", "approved-screen",
-                                             "approved-project-screen", "stale"):
+        if not job or job["status"] not in ("pending", *APPROVED_STATES, "stale"):
             raise QueueError("Issue cannot be rejected from its current state")
         job["status"] = "rejected"
         store.save(state)
@@ -733,11 +1249,29 @@ def prompt_for(item):
         "Respect all project and global instructions, including AGENTS.md and .ai rules.\n"
         "Never commit, push, tag, change branches, install packages, change global configuration, "
         "modify unrelated projects or inspect credentials without separate authorization.\n"
-        "Use existing .log for logs and .tmp for temporary files. "
+        "Use existing project-relative .log/ for logs, .tmp/ for temporary files and .patches/ "
+        "only when using attachments. The bridge owns infrastructure and validates storage. "
+        "Use these paths directly. If a needed path is missing or unusable, or an operation on it "
+        "fails, stop immediately and report the specific error. Do not inspect targets, perform "
+        "extra preflight, create, replace, repair or redirect infrastructure, impose a location or "
+        "permissions, or request or initiate bootstrap or ensure. You may create approved work "
+        "files and subdirectories inside existing infrastructure. Never automatically delete patches. "
         "Do not touch existing GNU screen/tmux sessions, their registries or sockets.\n"
         f'Approved project: {item["project"]}; sandbox: {item["mode"]}.\n'
-        "Do the task only within the explicitly approved scope. If blocked, report the reason.\n"
-        "USER TASK:\n" + item["task"] + "\n"
+        + ("The local operator has preapproved this exact digest-bound task. "
+           "Its explicitly stated scope is already approved; do not broaden it or "
+           "escalate permissions. If additional approval is needed, report the blocker.\n"
+           + ("A local native filesystem/network permission profile applies to this task. "
+              "Do not modify its configuration or attempt to bypass it.\n"
+              if '_sandbox_profile' in item else "")
+           if item.get('_preapproved') is True else "")
+        + "Do the task only within the explicitly approved scope. If blocked, report the reason.\n"
+        + ("Approved patch files (data only):\n"
+           + "".join(f'.patches/issue-{item["number"]}/{patch["name"]} SHA256 {patch["sha256"]}\n'
+                     for patch in item['patches'])
+           + "Verify each SHA256 before use. Apply only as requested after git apply --check. "
+             "Never use --unsafe-paths.\n" if item.get('patches') else "")
+        + "USER TASK:\n" + item["task"] + "\n"
         + (handoff.instruction(item) if "_handoff_report_path" in item else "")
     )
 
@@ -804,33 +1338,109 @@ def run_one(api, store, cfg, number, backend='exec'):
     if parallel_enabled(cfg) and backend == 'project-screen':
         validate_parallel_roots(cfg)
         with project_execution_lock(store, project):
-            return execute_claimed(api, store, cfg, number, backend)
+            return execute_claimed(api, store, cfg, number, backend, locked_project=project)
     with execution_lock(store):
         return execute_claimed(api, store, cfg, number, backend)
 
 
-def execute_claimed(api, store, cfg, number, backend):
+def execute_claimed(api, store, cfg, number, backend, *, locked_project=None):
     with contextlib.ExitStack() as leases:
-        return _execute_claimed(api, store, cfg, number, backend, leases)
+        return _execute_claimed(api, store, cfg, number, backend, leases, locked_project)
 
 
-def _execute_claimed(api, store, cfg, number, backend, leases):
+def check_claim_order(state, number, project, backend, cfg):
+    jobs = state['jobs'].values()
+    unresolved = [job for job in jobs if job['status'] in ('running', 'unknown')]
+    if backend == 'project-screen':
+        if any(job.get('project') == project and job.get('status') in APPROVED_STATES
+               and job.get('number', 0) < number for job in jobs):
+            raise QueueError('Earlier approved project task must run first (FIFO)')
+        if any(job.get('project') == project for job in unresolved):
+            raise QueueError('project_busy: unresolved project claim; manual review required')
+        if parallel_enabled(cfg):
+            if any(job.get('backend') != 'project-screen' for job in unresolved):
+                raise QueueError('Unresolved legacy claim; cannot overlap')
+            return
+    if any(job['status'] == 'running' for job in unresolved):
+        raise QueueError('Unresolved running claim; review before starting another job')
+
+
+def _execute_claimed(api, store, cfg, number, backend, leases, locked_project):
     require_runnable_backend(backend, cfg)
     # Reject changed or incompatible backend bindings before any remote access.
     with store.lock():
-        job = store.load()["jobs"].get(str(number))
+        state = store.load()
+        job = state["jobs"].get(str(number))
         if not job or approved_backend(job) != backend:
             raise QueueError("Approval backend mismatch")
+        if locked_project is not None and job['project'] != locked_project:
+            raise QueueError('Approval project changed before execution lock')
+        if job.get('worker_host', cfg['worker_hostname']) != cfg['worker_hostname']:
+            raise QueueError('Approval backend/host mismatch')
+        if not preapproval_matches(cfg, job, report_storage_error=True):
+            revoke_preapproval(job)
+            store.save(state)
+            raise QueueError('Preapproval revoked; local approval required')
+        automatic = job['status'] == 'preapproved'
+        snapshot = job.get('preapproval')
+        binding = (snapshot if automatic else job).get('workspace_binding')
+        approved_project = job['project']
     api.validate_repo()
-    allowed = ({"exec": ("approved",), "screen": ("approved-screen",),
-                "project-screen": ("approved-project-screen",)})[backend]
+    allowed = (('preapproved',) if automatic else
+               ({"exec": ("approved",), "screen": ("approved-screen",),
+                 "project-screen": ("approved-project-screen",)})[backend])
     item = validated_remote(api, store, cfg, number, allowed)
+    if backend == 'project-screen' and item['project'] != approved_project:
+        raise QueueError('Approved project changed before admission')
     project_dir = secure_project_dir(cfg["project_roots"][item["project"]])
+    if automatic and project_dir != snapshot['root']:
+        raise QueueError('Preapproved project root changed; no launch')
+
+    def check_storage():
+        if item['mode'] == 'workspace-write':
+            return managed_storage(cfg, item, project_dir) == binding
+        return binding is None
+
+    if not check_storage():
+        with store.lock():
+            state = store.load()
+            current = state['jobs'].get(str(number))
+            if current == job:
+                revoke_preapproval(current)
+                store.save(state)
+        raise QueueError('Managed Queue storage approval missing or changed; approve again')
+    if binding is not None:
+        item['_workspace_binding'] = binding
     item['_approved_project_root'] = project_dir
-    options = git_check_options(project_dir, project_dir)
+    try:
+        if automatic:
+            options = codex_options(item['mode'], project_dir, project_dir,
+                                    policy=snapshot['sandbox'], digest=item['digest'],
+                                    binding=binding)
+        else:
+            options = ['--sandbox', item['mode'], '-C', project_dir,
+                       *git_check_options(project_dir, project_dir),
+                       *legacy_write_options(item['mode'], binding)]
+    except (OSError, ValueError, RuntimeError, TypeError, KeyError) as exc:
+        raise QueueError(f'Queue sandbox validation failed: {exc}') from None
+    if automatic and item.get('patches'):
+        for patch in item['patches']:
+            relative = Path(f"issue-{number}") / patch['name']
+            locations = (Path(project_dir) / '.patches' / relative,
+                         Path(item['_patch_binding']['target']) / relative)
+            if any(Path(deny) == path or Path(deny) in path.parents
+                   for path in locations for deny in snapshot['sandbox']['deny_paths']):
+                raise QueueError('Patch storage is denied by the sandbox policy')
     codex = Path(cfg["codex_bin"])
     if not codex.is_file() or not os.access(codex, os.X_OK):
         raise QueueError("Configured codex binary unavailable")
+    def check_rules():
+        try:
+            rules.launch_check(codex, project_dir, store.tmp_dir)
+        except rules.RulesError as exc:
+            raise QueueError(f'Ověření projektových příkazových pravidel: {exc}') from None
+
+    check_rules()
     if backend == "project-screen":
         # An occupied project is WAITING, never an unknown/consumed approval.
         # Admission is covered by the Queue lock (global or project-scoped).
@@ -844,49 +1454,119 @@ def _execute_claimed(api, store, cfg, number, backend, leases):
             item['_project_validation'] = project_backend.preclaim(cfg, item['project'], project_dir, str(codex))
         except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
             raise QueueError(f"project-screen preclaim refused: {exc}") from None
+        def recheck_project_request():
+            api.validate_repo()
+            checked = validated_remote(api, store, cfg, number, allowed)
+            if (checked['id'] != item['id'] or checked['digest'] != item['digest']
+                    or checked['project'] != approved_project
+                    or checked.get('_patch_binding') != item.get('_patch_binding')):
+                raise QueueError('Approved request or patch storage changed before claim')
+            current = current_policy(cfg)
+            if secure_project_dir(current['project_roots'][approved_project]) != project_dir:
+                raise QueueError('Approved project root changed before claim')
+            check_rules()
+            if not check_storage():
+                raise QueueError('Managed Queue storage changed before claim')
+            with store.lock():
+                latest = store.load()
+                approved = latest['jobs'].get(str(number))
+                if (not approved or approved.get('status') not in allowed
+                        or approved.get('id') != item['id'] or approved.get('digest') != item['digest']
+                        or approved.get('project') != approved_project
+                        or approved_backend(approved) != backend
+                        or approved.get('worker_host', cfg['worker_hostname']) != cfg['worker_hostname']
+                        or approved.get('preapproval') != snapshot
+                        or (not automatic and approved.get('workspace_binding') != binding)):
+                    raise QueueError('Queue approval changed before claim')
+                if not preapproval_matches(cfg, approved):
+                    revoke_preapproval(approved)
+                    store.save(latest)
+                    raise QueueError('Preapproval revoked; local approval required')
+                check_claim_order(latest, number, approved_project, backend, cfg)
+            return checked
+
+        with store.lock():
+            check_claim_order(store.load(), number, approved_project, backend, cfg)
         try:
             import gpt2codex_queue_recovery as recovery
-            _view, _anchor, restored = recovery.ensure_anchor(
-                store, cfg, item, project_dir, item['_project_validation'])
-            if restored:
-                worker_event(store, 'anchor_recovered', number, backend, item['mode'])
             screen_backend.require_chatgpt(str(codex), screen_backend.clean_env())
+            with policy_lease(cfg.get('_preapproval_config_path')):
+                view, anchor, event = recovery.ensure_anchor(
+                    store, cfg, item, project_dir, item['_project_validation'], recheck=recheck_project_request)
+            if event:
+                worker_event(store, event, number, backend, item['mode'])
+        except QueueError:
+            raise
         except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
             raise QueueError(f"project-screen waiting: {exc}") from None
-    # Commit the single-use claim before the process begins. Crashes require manual review.
-    with store.lock():
+    # A slow backend preflight must not reuse a remote request that was edited
+    # after its first validation. No new automatic approval of edited requests.
+    if backend == 'project-screen':
+        checked = recheck_project_request()
+        if item.get('patches'):
+            item['_patch_payloads'] = checked['_patch_payloads']
+    elif automatic or item.get('patches'):
+        if item.get('patches'):
+            api.validate_repo()
+        checked = validated_remote(api, store, cfg, number, allowed)
+        if checked['digest'] != item['digest']:
+            raise QueueError('Approved request changed before claim')
+        if item.get('patches'):
+            item['_patch_payloads'] = checked['_patch_payloads']
+    # Hold the shared local policy lease through installation and claim publication.
+    policy_path = cfg.get('_preapproval_config_path') if backend == 'project-screen' or item.get('patches') else None
+    with policy_lease(policy_path), store.lock():
         state = store.load()
         job = state["jobs"].get(str(number))
         if not job or job["status"] not in allowed or job["digest"] != item["digest"]:
             raise QueueError("Execution claim rejected")
+        if backend == 'project-screen':
+            current_policy(cfg)
+            if job['id'] != item['id'] or job['project'] != approved_project:
+                raise QueueError('Queue approval identity changed before claim')
         if job.get("backend", backend) != backend or job.get("worker_host", cfg["worker_hostname"]) != cfg["worker_hostname"]:
             raise QueueError("Approval backend/host mismatch")
-        if backend == 'project-screen':
-            earlier = [j for j in state['jobs'].values()
-                       if j.get('project') == item['project']
-                       and j.get('status') in ('approved', 'approved-screen',
-                                                    'approved-project-screen')
-                       and j.get('number', 0) < number]
-            if earlier:
-                raise QueueError('Earlier approved project task must run first (FIFO)')
-        unresolved = [j for j in state['jobs'].values()
-                      if j['status'] in ('running', 'unknown')]
-        if parallel_enabled(cfg) and backend == 'project-screen':
-            for other in unresolved:
-                if other.get('project') == item['project']:
-                    raise QueueError('project_busy: unresolved project claim; manual review required')
-                if other.get('backend') != 'project-screen':
-                    raise QueueError('Unresolved legacy claim; cannot overlap')
-        elif any(j['status'] == 'running' for j in unresolved):
-            raise QueueError('Unresolved running claim; review before starting another job')
+        if automatic != (job['status'] == 'preapproved') or job.get('preapproval') != snapshot:
+            raise QueueError('Approval origin changed before claim')
+        if not preapproval_matches(cfg, job):
+            revoke_preapproval(job)
+            store.save(state)
+            raise QueueError('Preapproval revoked; local approval required')
+        if not automatic and (job.get('workspace_binding') != binding or not check_storage()):
+            raise QueueError('Managed Queue storage changed before claim; no launch')
+        if automatic:
+            item['_preapproved'] = True
+            item['_sandbox_profile'] = snapshot['sandbox']
+        check_claim_order(state, number, item['project'], backend, cfg)
         if backend == "project-screen":
             try:
                 project_backend.validate_start(item["_project_validation"], item["project"], project_dir, str(codex))
             except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
                 raise QueueError(f"project-screen preclaim changed: {exc}") from None
             job["project_validation"] = item["_project_validation"]
+        if item.get('patches'):
+            require_patch_permission(cfg, item)
+            patch_binding = item['_patch_binding']
+            if patch_binding['root'] != project_dir:
+                raise QueueError('Patch project root changed')
+            try:
+                patches.install(patch_binding, number, item['patches'], item.pop('_patch_payloads'))
+                patches.verify_installed(patch_binding, number, item['patches'])
+            except (OSError, patches.PatchError) as exc:
+                raise QueueError('Cannot install managed patches: ' +
+                                 (str(exc) if isinstance(exc, patches.PatchError)
+                                  else 'storage missing, unsafe or unavailable; check workspace ensure')) from None
+            require_patch_permission(cfg, item)
+        if backend == 'project-screen':
+            try:
+                if project_backend.anchor_ready(store, approved_project, project_dir) != (view, anchor):
+                    raise QueueError('Project screen or anchor changed before claim')
+            except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
+                raise QueueError(f'project-screen waiting: {exc}') from None
+            item['_project_anchor'] = (view, anchor)
         job["status"] = "running"
         job.pop('block', None)
+        job.pop('patch_block', None)
         job["backend"] = backend
         job["worker_host"] = cfg["worker_hostname"]
         job["started_at"] = int(time.time())
@@ -909,7 +1589,7 @@ def _execute_claimed(api, store, cfg, number, backend, leases):
     env = os.environ.copy()
     for key in ("GITHUB_TOKEN", "GH_TOKEN", "GH_ENTERPRISE_TOKEN", "OPENAI_API_KEY", "CODEX_API_KEY"):
         env.pop(key, None)
-    cmd = [str(codex), "exec", "--sandbox", item["mode"], "-C", project_dir, *options, "-"]
+    cmd = [str(codex), 'exec', *options, '-']
     exit_code = 127
     result_known = backend == "exec"
     try:
@@ -943,12 +1623,15 @@ def _execute_claimed(api, store, cfg, number, backend, leases):
                 store.save(state)
             result_known = True
         elif backend == "exec":
+            rules.launch_check(codex, project_dir, store.tmp_dir, env=env)
             worker_event(store, "launch_started", number, backend, item["mode"])
             exit_code = run_exec(cmd, project_dir, env, item, outpath, errpath)
         else:
             raise QueueError("Unrecognized backend: execution refused")
     except Exception as exc:
-        print(f"Local Codex launch failed: {type(exc).__name__}", file=sys.stderr)
+        from gpt2codex_queue_project import WorkspaceStorageError
+        reason = str(exc) if isinstance(exc, (WorkspaceStorageError, rules.RulesError)) else type(exc).__name__
+        print(f"Local Codex launch failed: {reason}", file=sys.stderr)
     status = ("done" if exit_code == 0 else "failed") if result_known else "unknown"
     with store.lock():
         state = store.load()
@@ -1019,6 +1702,11 @@ def run_exec(cmd, project_dir, env, item, outpath, errpath):
                 # needs no extra writable sandbox paths for read-only requests.
                 cmd = cmd[:-1] + ["--output-schema", str(item["_handoff_schema_path"]),
                                    "--output-last-message", str(item["_handoff_report_path"]), "-"]
+            if item.get('patches'):
+                patches.verify_installed(item['_patch_binding'], item['number'], item['patches'])
+            if item['mode'] == 'workspace-write':
+                from gpt2codex_queue_project import require_workspace_binding
+                require_workspace_binding(item.get('_workspace_binding'), item['project'], project_dir)
             proc = subprocess.Popen(cmd, cwd=project_dir, env=env, stdin=subprocess.PIPE,
                                     stdout=fout, stderr=ferr, start_new_session=True)
             try:
@@ -1034,7 +1722,9 @@ def run_exec(cmd, project_dir, env, item, outpath, errpath):
                     proc.communicate()
                 exit_code = 124
     except Exception as exc:
-        print(f"Local Codex launch failed: {type(exc).__name__}", file=sys.stderr)
+        from gpt2codex_queue_project import WorkspaceStorageError
+        reason = str(exc) if isinstance(exc, WorkspaceStorageError) else type(exc).__name__
+        print(f"Local Codex launch failed: {reason}", file=sys.stderr)
     return exit_code
 
 
@@ -1101,7 +1791,7 @@ def _dispatch_parallel(api, store, cfg, pool, inflight, jobs, attempted=None):
 def _approved_jobs(store):
     with store.lock():
         return [(job['number'], dict(job)) for job in store.load()['jobs'].values()
-                if job['status'] in ('approved', 'approved-screen', 'approved-project-screen')]
+                if job['status'] in APPROVED_STATES]
 
 
 def run_approved(api, store, cfg, *, pool=None, inflight=None):
@@ -1281,8 +1971,7 @@ def worker_ready(cfg, store):
         ready = ready and shutil.which("screen") is not None
     with store.lock():
         jobs = list(store.load()["jobs"].values())
-    idle = not any(j["status"] in ("approved", "approved-screen", "approved-project-screen",
-                                   "running", "unknown", "stale") for j in jobs)
+    idle = not any(j["status"] in (*APPROVED_STATES, "running", "unknown", "stale") for j in jobs)
     try:
         with execution_lock(store):
             pass
@@ -1290,7 +1979,7 @@ def worker_ready(cfg, store):
         idle = False
     print(f"WORKER_READY={'YES' if ready else 'NO'} BACKEND={backend} IDLE={'YES' if idle else 'NO'}")
     if backend == "project-screen":
-        print("STATE=home-local-state CANARY=opt-in PROJECT_SCREEN=existing-registered-anchor")
+        print("STATE=home-local-state CANARY=opt-in PROJECT_SCREEN=automatic-anchor-preclaim")
     if parallel_enabled(cfg):
         print(f"PROJECT_PARALLEL=CANARY CAPACITY={parallel_capacity(cfg)} (per worker)")
     else:
@@ -1300,13 +1989,25 @@ def worker_ready(cfg, store):
 
 
 def main(argv=None):
-    parser = argparse.ArgumentParser(description="gpt2codex private GitHub Issues queue worker")
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--config", default=str(default_config_path()))
     parser.add_argument("--repo-root", default=str(Path(__file__).resolve().parent))
     sub = parser.add_subparsers(dest="action", required=True)
     init = sub.add_parser("init-config")
     init.add_argument("--repository", default="Pitriss/gpt2codex-queue")
     sub.add_parser("check")
+    patch_config = sub.add_parser('patch-permission', help='Local per-project attachment permission')
+    patch_config.add_argument('project', nargs='?')
+    patch_config.add_argument('--set', choices=('on', 'off'))
+    patch_config.add_argument('--revision')
+    permissions = sub.add_parser('project-permissions', help='Local combined editor for Queue project permissions')
+    permissions.add_argument('project', nargs='?')
+    permissions.add_argument('--save', action='store_true', help='Read the new project permissions as JSON from stdin')
+    permissions.add_argument('--revision')
+    project_rules = sub.add_parser('project-rules', help='Local native command-rule editor')
+    project_rules.add_argument('project')
+    project_rules.add_argument('--save', action='store_true', help='Read rule rows as JSON from stdin')
+    project_rules.add_argument('--revision')
     sub.add_parser("worker-ready", help="Offline readiness and idle diagnostics; no credentials or sessions")
     sub.add_parser("poll")
     sub.add_parser("list")
@@ -1339,7 +2040,8 @@ def main(argv=None):
     screen = sub.add_parser("run-screen", help="One approved Issue in a NEW isolated screen slot")
     screen.add_argument("number", type=int)
     watch = sub.add_parser("watch")
-    watch.add_argument("--interval", type=int, default=60)
+    watch.add_argument("--interval", type=int, default=MIN_POLL_INTERVAL,
+                       help="Seconds between polls (default and minimum: %(default)s)")
     pub = sub.add_parser("publish-summary")
     pub.add_argument("number", type=int)
     pub.add_argument("file")
@@ -1350,7 +2052,78 @@ def main(argv=None):
     if args.action == "init-config":
         init_config(args.config, args.repository)
         return 0
+    if args.action == 'project-rules':
+        try:
+            if args.save != (args.revision is not None):
+                raise rules.RulesError('Uložení vyžaduje revizi z místního načtení.')
+            cfg = load_config(args.config)
+            if args.project not in cfg['project_roots']:
+                raise rules.RulesError('Projekt není v místním seznamu Queue.')
+            rows = None
+            if args.save:
+                raw = sys.stdin.buffer.read(rules.MAX_BYTES + 1)
+                if len(raw) > rules.MAX_BYTES:
+                    raise rules.RulesError('Příkazová pravidla překračují velikostní limit.')
+                rows = json.loads(raw.decode('utf-8'), object_pairs_hook=unique_object)
+                if type(rows) is not list:
+                    raise rules.RulesError('Očekávám seznam příkazových pravidel.')
+            result = rules.settings(cfg['codex_bin'], secure_project_dir(cfg['project_roots'][args.project]),
+                                    Path(args.repo_root).expanduser().absolute() / '.tmp',
+                                    rows=rows, revision=args.revision)
+        except rules.RulesError as exc:
+            print(json.dumps({'error': str(exc)}))
+            return 2
+        except (QueueError, OSError, ValueError, RecursionError):
+            print(json.dumps({'error': 'Nepodařilo se načíst místní nastavení nebo vstup pravidel.'}))
+            return 2
+        print(json.dumps(result))
+        return 0
+    if args.action == 'project-permissions':
+        if args.save != (args.revision is not None) or (args.save and args.project is None):
+            raise QueueError('A permission change requires a project and its revision')
+        try:
+            if args.project is None:
+                result = sorted(load_config(args.config)['project_roots'])
+            else:
+                setting = None
+                if args.save:
+                    raw = sys.stdin.buffer.read(65537)
+                    if len(raw) > 65536:
+                        raise QueueError('Project permissions exceed size limit')
+                    try:
+                        setting = json.loads(raw.decode('utf-8'), object_pairs_hook=unique_object)
+                    except (ValueError, RecursionError):
+                        raise QueueError('Invalid project permissions JSON') from None
+                    if type(setting) is not dict:
+                        raise QueueError('Invalid project permissions JSON')
+                result = project_permission_settings(args.config, args.project, setting, args.revision)
+        except PermissionConflict:
+            print(json.dumps({'error': 'revision_conflict'}))
+            return 2
+        except PermissionRecoveryRequired:
+            print(json.dumps({'error': 'recovery_required'}))
+            return 2
+        except OSError:
+            raise QueueError('Private queue config unavailable') from None
+        print(json.dumps(result))
+        return 0
+    if args.action == 'patch-permission':
+        if args.project is None:
+            if args.set or args.revision:
+                raise QueueError('Project ID required to change patch permission')
+            print(json.dumps(sorted(load_config(args.config)['project_roots'])))
+            return 0
+        if (args.set is None) != (args.revision is None):
+            raise QueueError('A permission change requires the revision from a local read')
+        try:
+            result = patch_permission_settings(
+                args.config, args.project, args.set == 'on' if args.set else None, args.revision)
+        except OSError:
+            raise QueueError('Private queue config unavailable') from None
+        print(json.dumps(result))
+        return 0
     cfg = load_config(args.config)
+    cfg['_preapproval_config_path'] = str(Path(args.config).expanduser().absolute())
     repo_root = Path(args.repo_root).resolve(strict=True)
     if not (repo_root / ".tmp").is_dir() or not (repo_root / ".log").is_dir():
         raise QueueError("Project .tmp/.log managed directories missing; no bootstrap attempted")
@@ -1417,8 +2190,9 @@ def main(argv=None):
     elif args.action == "poll":
         scan(api, store, cfg)
     elif args.action == "show":
+        api.validate_repo()
         show_item(validated_remote(api, store, cfg, args.number,
-                                   ("pending", "approved", "approved-screen", "approved-project-screen")))
+                                   ("pending", *APPROVED_STATES)))
     elif args.action == "approve":
         api.validate_repo()
         approve(api, store, cfg, args.number, args.digest_prefix, args.backend)
@@ -1436,8 +2210,8 @@ def main(argv=None):
     elif args.action == "publish-handoff":
         return 0 if publish_handoff(api, store, cfg, args.number) else 2
     elif args.action == "watch":
-        if args.interval < 30:
-            raise QueueError("Minimum poll interval is 30 seconds")
+        if args.interval < MIN_POLL_INTERVAL:
+            raise QueueError(f"Minimum poll interval is {MIN_POLL_INTERVAL} seconds")
         # A single watch worker per machine; local reviewers can still use the state lock.
         fd = os.open(store.state_dir / "watch.lock", os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0), 0o600)
         with os.fdopen(fd, "r+") as f:
@@ -1446,7 +2220,7 @@ def main(argv=None):
             except BlockingIOError:
                 raise QueueError("Another watcher is running") from None
             worker_event(store, "worker_started", backend=execution_backend(cfg))
-            print("WATCHING private GitHub queue (new tasks always require local approval)", flush=True)
+            print("WATCHING private GitHub queue (manual or locally configured preapproval)", flush=True)
             with contextlib.ExitStack() as stack:
                 pool = (stack.enter_context(ThreadPoolExecutor(
                     max_workers=parallel_capacity(cfg), thread_name_prefix='g2c-q'))
@@ -1463,10 +2237,14 @@ def main(argv=None):
                                 if not job:
                                     continue
                                 title = " ".join(str(job["title"]).split())[:160]
+                                summary = "Změna queue"
+                                message = f"Byla načtena úloha číslo {key} - {title}"
+                                if job["status"] == "preapproved":
+                                    summary += " – PREAPPROVED"
+                                    message += "\nÚloha byla předběžně schválena a nevyžaduje ruční potvrzení."
                                 try:
                                     subprocess.run(["notify-send", "--app-name=g2c queue",
-                                                    "Změna queue",
-                                                    f"Byla načtena úloha číslo {key} - {title}"],
+                                                    summary, message],
                                                    timeout=5, check=False)
                                 except (OSError, subprocess.TimeoutExpired):
                                     pass

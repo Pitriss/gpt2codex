@@ -5,7 +5,7 @@ persistent Codex terminals. GNU screen is the default multiplexer; tmux is an
 optional per-project preference. Konsole KPart and QTermWidget are independent
 terminal backends. Codex is supplied separately by the operator.
 
-The Debian package release target is **0.1.3** (tag `v0.1.3`).
+The Debian package release target is **0.1.4** (tag `v0.1.4`).
 A pushed stable tag starts isolated Debian package builds and release tests.
 Publication happens only after mandatory checks and the configured
 GitHub environment and RELEASE_PUBLISH_ENABLED gate. Debian 13 amd64 is
@@ -15,10 +15,29 @@ existing approved release only after its own validation. Consult the actual
 release assets and CI results; preparing a version does not publish it or
 establish native ARM hardware or Devuan compatibility.
 
+## GitHub Queue in 0.1.4
+
+- Per-project opt-in preapproval binds the request digest to the local policy.
+  Invocation-local Codex profiles control network access and explicit
+  read, write and deny paths. Built-in read access still applies, so the read
+  directory list cannot serve as a complete allowlist.
+- Separate attachment opt-in supports verified Issue comment and Artifact
+  downloads into bridge-managed `.patches/`. Workspace policy V3 defines how
+  managed paths are used. Queue also corrects delivery of its short handoff.
+- The project permissions editor includes native command prefixes for default,
+  ask and forbid. It offers no native allow bypass. **Follow log** controls
+  tailing in Queue Worker.
+- Queue polling defaults to 20 seconds, also its minimum. Longer explicit
+  intervals remain valid. Local desktop notifications mark preapproved jobs
+  when `notify-send` is available. The opt-in `project-screen` canary prepares
+  a verified idle project anchor before claiming a job.
+
+See the [Queue guide](gpt2codex-github-queue-README.md) for setup and limits.
+
 ## Safety and current limits
 
-The GUI only attaches verified existing sessions. Starts need explicit local
-approval. Changing a project's multiplexer preference never migrates, stops,
+The GUI only attaches verified existing sessions. Manual starts need explicit
+local approval. Changing a project's multiplexer preference never migrates, stops,
 detaches or replaces an existing session. Reconnect never restarts Codex.
 Installation/removal supplies no service, autostart, session recovery or
 registry/socket migration. No particular init system is required.

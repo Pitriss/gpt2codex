@@ -1,12 +1,5 @@
 #!/usr/bin/env python3
-"""Experimental single-job project-screen Queue backend.
-
-No project-screen server is created, adopted, killed, or replaced. A human must
-first explicitly add a non-Codex anchor to the existing registered screen and
-exit any manual Codex. The legacy backends are not modified. The canary is
-opt-in per private config and is deliberately single-job, not a concurrent
-project dispatcher. It is not a substitute for the unfinished Rust supervisor.
-"""
+"""Opt-in Queue backend for verified, idle Rust-managed project screens."""
 import os
 import contextlib
 import fcntl
@@ -32,6 +25,14 @@ ANCHOR_TITLE = 'g2c-anchor'
 
 
 class ProjectScreenError(RuntimeError):
+    pass
+
+
+class ProjectBusy(ProjectScreenError):
+    pass
+
+
+class WorkspaceStorageError(RuntimeError):
     pass
 
 
@@ -94,6 +95,50 @@ def registered_metadata(cli, config, project, root, expected=None):
             and value['type'] in ('standard', 'non-git'),
             'Rust registry type/root mismatch')
     return value
+
+
+def workspace_binding(cfg, project, root, *, cli_stamp=None):
+    cli = cfg.get('bridge_cli') or shutil.which('gpt2codex')
+    require(isinstance(cli, str) and Path(cli).is_absolute(), 'Rust bridge CLI unavailable')
+    config = str(registry_config(cfg))
+    with pinned_executable(cli, cli_stamp) as pinned:
+        result = subprocess.run(
+            [cli, 'workspace', 'queue-storage', '--config', config, '--id', project],
+            env=slots.clean_env(), stdin=subprocess.DEVNULL, capture_output=True,
+            timeout=10, **pinned)
+    if result.returncode:
+        diagnostic = result.stderr[:4096].decode('utf-8', 'replace').strip()
+        raise ProjectScreenError('Managed Queue storage unavailable: ' + diagnostic)
+    require(len(result.stdout) <= 16384, 'Invalid managed Queue storage response')
+    try:
+        value = json.loads(result.stdout)
+        directories = value['directories']
+        require(value['id'] == project and value['root'] == root
+                and str(Path(root).resolve(strict=True)) == root
+                and set(directories) == {'tmp', 'log'},
+                'Managed Queue storage registry/root mismatch')
+        for kind, (target, dev, ino) in directories.items():
+            path = Path(target)
+            info = path.lstat()
+            require(path.is_absolute() and target == str(path.resolve(strict=True))
+                    and path.name == kind and path.parent.name == project
+                    and str((Path(root) / ('.' + kind)).resolve(strict=True)) == target
+                    and stat.S_ISDIR(info.st_mode) and (info.st_dev, info.st_ino) == (dev, ino),
+                    f'Managed .{kind} changed during validation')
+    except (KeyError, TypeError, ValueError, UnicodeError) as exc:
+        raise ProjectScreenError('Invalid managed Queue storage response') from exc
+    return {'bridge_cli': cli, 'registry_config': config, 'root': root, 'directories': directories}
+
+
+def require_workspace_binding(binding, project, root, cfg=None):
+    if not isinstance(binding, dict):
+        raise WorkspaceStorageError('Managed Queue storage approval missing; approve again')
+    try:
+        observed = workspace_binding(cfg if cfg is not None else binding, project, root)
+    except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
+        raise WorkspaceStorageError(f'Managed Queue storage validation failed: {exc}') from None
+    if observed != binding:
+        raise WorkspaceStorageError('Managed Queue storage changed since approval; approve again')
 
 
 @contextlib.contextmanager
@@ -239,8 +284,8 @@ def windows(view):
 
 def _anchor_file(store, project, create=False):
     anchors = store.state_dir / 'project-anchors'
-    if create and not anchors.exists():
-        anchors.mkdir(mode=0o700)
+    if create:
+        anchors.mkdir(mode=0o700, exist_ok=True)
     slots.private(anchors, True)
     return anchors / (project + '.json')
 
@@ -282,9 +327,10 @@ def _old_process_gone(pid, generation):
 
 def _archive_stale_anchor(path, project, view):
     """Preserve a dead predecessor's record; do not overwrite/reuse it."""
-    if not path.exists():
+    try:
+        old = slots.read(path)
+    except FileNotFoundError:
         return
-    old = slots.read(path)
     before = old.get('view') if isinstance(old, dict) else None
     require(isinstance(before, dict) and before.get('project') == project
             and before.get('root') == view['root']
@@ -304,22 +350,29 @@ def _archive_stale_anchor(path, project, view):
         os.close(fd)
 
 
-def prepare_anchor(store, project, root):
+def prepare_anchor(store, project, root, *, expected_session=None):
     """Record an existing *anchor-first* Rust-managed project screen only.
 
     No Codex, screen window, or server is started, replaced or stopped here.
-    A dead predecessor record is preserved by explicit operator approval.
+    An authorized caller may preserve and replace a dead predecessor record.
     """
     view = session(project, root)
+    if expected_session is not None:
+        require(view['full_id'] == expected_session, 'Project screen changed before anchor registration')
     before = windows(view)
-    require(before == [f'0:{ANCHOR_TITLE}'],
-            'Project screen is not anchor-first; use screen start --anchor-only after safe recovery')
+    if before != [f'0:{ANCHOR_TITLE}']:
+        raise ProjectBusy('project_busy: project screen is not anchor-first or has another window')
     pid = _anchor_pid(view)
-    require(_children(view['pid']) == [pid],
-            'Unverified anchor-only screen process tree')
+    if _children(view['pid']) != [pid]:
+        raise ProjectBusy('project_busy: project screen has another process')
     path = _anchor_file(store, project, create=True)
     _archive_stale_anchor(path, project, view)
-    require(not path.exists(), 'Anchor record still exists after archival')
+    try:
+        path.lstat()
+    except FileNotFoundError:
+        pass
+    else:
+        raise ProjectScreenError('Anchor record still exists after archival')
     saved = {'view': view, 'number': 0, 'pid': pid,
              'generation': slots.generation(pid)}
     slots.write(path, saved)
@@ -329,7 +382,8 @@ def prepare_anchor(store, project, root):
 def anchor_ready(store, project, root, *, idle=True):
     view = session(project, root)
     record = slots.read(_anchor_file(store, project))
-    require(record.get('view') == view and type(record.get('number')) is int,
+    require(isinstance(record, dict) and record.get('view') == view
+            and type(record.get('number')) is int and 'pid' in record and 'generation' in record,
             'Anchor registry/server mismatch')
     pid = record['pid']
     require(type(pid) is int and pid > 0 and slots.generation(pid) == record['generation']
@@ -341,8 +395,8 @@ def anchor_ready(store, project, root, *, idle=True):
     title = f"{record['number']}:{ANCHOR_TITLE}"
     require(title in values, 'Anchor window lost')
     if idle:
-        require(values == [title] and _children(view['pid']) == [pid],
-                'project_busy: existing manual screen window/process')
+        if values != [title] or _children(view['pid']) != [pid]:
+            raise ProjectBusy('project_busy: existing manual screen window/process')
         _no_external_codex(view['root'])
     return view, record
 
@@ -421,7 +475,7 @@ def _no_external_codex(root, *, proc_root=None, daemon_directory=None):
             if cwd == base or base in cwd.parents:
                 if _is_verified_app_server_daemon(proc, daemon_directory):
                     continue
-                raise ProjectScreenError('project_busy: Codex already running in workspace')
+                raise ProjectBusy('project_busy: Codex already running in workspace')
         except (FileNotFoundError, ProcessLookupError):
             continue
         except PermissionError:
@@ -429,16 +483,21 @@ def _no_external_codex(root, *, proc_root=None, daemon_directory=None):
 
 
 def launch(store, item, codex, root, prompt, env=None):
-    """Single-use launch into an operator-prepared, otherwise idle project screen."""
+    """Single-use launch into a verified idle project screen."""
     if env and any(k.startswith('G2C_PROJECT_SUPERVISOR') for k in env):
         raise ProjectScreenError('Supervisor STOP gate set; project canary forbidden')
     slots.require_legacy_launch_allowed(env)
     proof = item.get("_project_validation")
     validate_start(proof, item["project"], root, codex)
+    if item['mode'] == 'workspace-write':
+        require_workspace_binding(item.get('_workspace_binding'), item['project'], root)
     view, anchor = anchor_ready(store, item['project'], root)
+    require(item.get('_project_anchor', (view, anchor)) == (view, anchor),
+            'Project screen or anchor changed since claim')
     slots.require_chatgpt(codex, slots.clean_env())
     # A second check immediately before launch prevents the common manual race.
-    anchor_ready(store, item['project'], root)
+    require(anchor_ready(store, item['project'], root) == (view, anchor),
+            'Project screen or anchor changed before launch')
     slot = slots.prepare_slot(store, item, codex, str(Path(root).resolve()), prompt,
                               backend='project-screen')
     spec = slots.read(slot / 'spec.json')

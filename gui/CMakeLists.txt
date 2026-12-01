@@ -34,6 +34,8 @@ set(G2C_QUEUE_PYTHON_FILES
     gpt2codex_queue_dispatch.py
     gpt2codex_queue_handoff.py
     gpt2codex_queue_codex.py
+    gpt2codex_queue_patches.py
+    gpt2codex_queue_rules.py
     gpt2codex_queue_recovery.py)
 set(G2C_QUEUE_PYTHON_INSTALL_FILES)
 foreach(script IN LISTS G2C_QUEUE_PYTHON_FILES)

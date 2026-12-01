@@ -24,7 +24,7 @@ fn usage() {
     eprintln!("Tmux lifecycle:\n  session start --id ID --multiplexer tmux [--remain-on-exit] --approve-start [--program-status] [--config FILE]\n  session list|status [other options] --program-status\n  session archive --id ID --multiplexer tmux --expect-session-id FULL_ID --expect-process-start-ticks TICKS --approve-archive [--config FILE]\nArchive never authorizes a new start; legacy slots without namespace provenance are refused.");
     eprintln!("Local multiplexer commands:\n  gpt2codex session probe|projects|list [--config FILE]\n  gpt2codex session prefer --id ID --multiplexer screen|tmux [--config FILE]\n  gpt2codex session status|attach --bridge|--id ID --multiplexer screen|tmux [--expect-session-id ID (attach only)] [--window N (screen attach only)] [--config FILE]\n  gpt2codex session start --bridge|--id ID [--multiplexer screen|tmux] [--task LABEL] --approve-start [--config FILE]");
     eprintln!(
-        "Usage:\n  gpt2codex screen probe [--config FILE]\n  gpt2codex screen list [--config FILE]\n  gpt2codex screen status|attach --bridge|--id PROJECT_ID [--config FILE]\n  gpt2codex screen start --bridge|--id PROJECT_ID [--task LABEL] [--anchor-only (project only)] --approve-start [--config FILE]\n  gpt2codex mcp stdio [--config /absolute/config.toml] [--allow-context-read]\n  gpt2codex codex probe\n  gpt2codex codex diagnostics --id PROJECT_ID [--limit 10] [--config FILE]\n  gpt2codex codex sessions --cwd /absolute/project/path [--limit 25] [--pages 1]\n  gpt2codex codex session --cwd /absolute/project/path --id UUID\n  gpt2codex workspace bootstrap --project-dir ABS --id ID --directory REPO_DIR --git-name NAME --git-email EMAIL [--codex-name NAME] [--config FILE]\n  gpt2codex workspace adopt --id PROJECT_ID --directory REPO_DIR [--type standard|non-git] [--dry-run] [--config FILE]\n  gpt2codex workspace upgrade --id ID --to standard [--dry-run] [--config FILE]\n  gpt2codex workspace health|ensure|sync-policy --id ID [--config FILE]\n  gpt2codex projects list [--config /absolute/config.toml]\n  gpt2codex project metadata|info|contexts|sessions|session|read|name --id PROJECT_ID [--config /absolute/config.toml]\n    project sessions: [--limit 25] [--pages 1]\n    project session: --thread UUID\n    project read: --scope global|project --file ALLOWLISTED_PATH\n    project name: --task SHORT_TASK\n\nP0 mode: read-only MCP; workspace writes and screen start/attach require explicit LOCAL CLI invocation, never exposed via MCP."
+        "Usage:\n  gpt2codex screen probe [--config FILE]\n  gpt2codex screen list [--config FILE]\n  gpt2codex screen status|attach --bridge|--id PROJECT_ID [--config FILE]\n  gpt2codex screen start --bridge|--id PROJECT_ID [--task LABEL] [--anchor-only (project only)] --approve-start [--config FILE]\n  gpt2codex mcp stdio [--config /absolute/config.toml] [--allow-context-read]\n  gpt2codex codex probe\n  gpt2codex codex diagnostics --id PROJECT_ID [--limit 10] [--config FILE]\n  gpt2codex codex sessions --cwd /absolute/project/path [--limit 25] [--pages 1]\n  gpt2codex codex session --cwd /absolute/project/path --id UUID\n  gpt2codex workspace bootstrap --project-dir ABS --id ID --directory REPO_DIR --git-name NAME --git-email EMAIL [--codex-name NAME] [--config FILE]\n  gpt2codex workspace adopt --id PROJECT_ID --directory REPO_DIR [--type standard|non-git] [--dry-run] [--config FILE]\n  gpt2codex workspace upgrade --id ID --to standard [--dry-run] [--config FILE]\n  gpt2codex workspace health|ensure|sync-policy|patch-storage|queue-storage --id ID [--config FILE]\n  gpt2codex projects list [--config /absolute/config.toml]\n  gpt2codex project metadata|info|contexts|sessions|session|read|name --id PROJECT_ID [--config /absolute/config.toml]\n    project sessions: [--limit 25] [--pages 1]\n    project session: --thread UUID\n    project read: --scope global|project --file ALLOWLISTED_PATH\n    project name: --task SHORT_TASK\n\nP0 mode: read-only MCP; workspace writes and screen start/attach require explicit LOCAL CLI invocation, never exposed via MCP."
     );
 }
 
@@ -350,6 +350,16 @@ fn run_workspace(action: &str, args: impl Iterator<Item = String>) -> Result<(),
             let changed = workspace::sync_policy(&config)?;
             println!("workspace_policy_sync={} project_id={id}", if changed { "updated" } else { "unchanged" });
         }
+        "patch-storage" => {
+            let (root, target) = workspace::patch_storage(&config, &id)?;
+            println!("{}", serde_json::json!({"id": id, "root": root, "target": target}));
+            return Ok(());
+        }
+        "queue-storage" => {
+            let (root, directories) = workspace::queue_storage(&config, &id)?;
+            println!("{}", serde_json::json!({"id": id, "root": root, "directories": directories}));
+            return Ok(());
+        }
         "health" => (),
         _ => return Err("unknown workspace subcommand".into()),
     }
@@ -371,6 +381,9 @@ struct ScreenOptions {
     approve_start: bool,
     approve_recover: bool,
     anchor_only: bool,
+    expected_root: Option<PathBuf>,
+    expected_session: Option<String>,
+    expected_ticks: Option<u64>,
 }
 
 fn parse_screen_options(args: impl Iterator<Item = String>, action: &str) -> Result<ScreenOptions, &'static str> {
@@ -382,6 +395,18 @@ fn parse_screen_options(args: impl Iterator<Item = String>, action: &str) -> Res
             "--approve-start" if action == "start" && !values.approve_start => values.approve_start = true,
             "--anchor-only" if action == "start" && !values.anchor_only => values.anchor_only = true,
             "--approve-recover" if action == "recover" && !values.approve_recover => values.approve_recover = true,
+            "--expect-root" if action == "start" && values.expected_root.is_none() => {
+                let root = PathBuf::from(args.next().ok_or("missing expected project root")?);
+                if !root.is_absolute() { return Err("expected project root must be absolute"); }
+                values.expected_root = Some(root);
+            }
+            "--expect-session-id" if action == "recover" && values.expected_session.is_none() => {
+                values.expected_session = Some(args.next().ok_or("missing expected session ID")?);
+            }
+            "--expect-process-start-ticks" if action == "recover" && values.expected_ticks.is_none() => {
+                values.expected_ticks = Some(args.next().ok_or("missing process generation")?
+                    .parse().map_err(|_| "invalid process generation")?);
+            }
             "--config" if values.config.is_none() => values.config = Some(PathBuf::from(args.next().ok_or("missing config path")?)),
             "--id" if matches!(action, "start" | "attach" | "status" | "recover") && values.id.is_none() => values.id = Some(args.next().ok_or("missing project ID")?),
             "--task" if action == "start" && values.task.is_none() => values.task = Some(args.next().ok_or("missing task label")?),
@@ -394,11 +419,15 @@ fn parse_screen_options(args: impl Iterator<Item = String>, action: &str) -> Res
             if action == "start" && !values.approve_start { return Err("screen start requires --approve-start"); }
             if action != "start" && (values.task.is_some() || values.approve_start || values.anchor_only) { return Err("unexpected screen option"); }
             if values.anchor_only && values.bridge { return Err("anchor-only start requires --id PROJECT_ID"); }
+            if values.expected_root.is_some() && !values.anchor_only { return Err("--expect-root requires --anchor-only"); }
             if values.approve_recover { return Err("unexpected recovery approval"); }
         }
         "recover" => {
             if values.bridge || values.id.is_none() { return Err("recovery requires --id; bridge slot is protected"); }
             if !values.approve_recover { return Err("screen recover requires --approve-recover"); }
+            if values.expected_session.is_some() != values.expected_ticks.is_some() {
+                return Err("recovery requires both expected session ID and process generation");
+            }
             if values.task.is_some() || values.approve_start || values.anchor_only { return Err("unexpected screen option"); }
         }
         "list" | "probe" => {
@@ -431,7 +460,7 @@ fn run_screen(action: &str, args: impl Iterator<Item = String>) -> Result<(), Bo
         "start" => {
             let task = opts.task.as_deref().unwrap_or(if opts.bridge { "Bridge" } else { "Codex" });
             let status = if opts.anchor_only {
-                screen::start_anchor(&config, target, task)?
+                screen::start_anchor_checked(&config, target, task, opts.expected_root.as_deref())?
             } else {
                 screen::start(&config, target, task)?
             };
@@ -441,7 +470,7 @@ fn run_screen(action: &str, args: impl Iterator<Item = String>) -> Result<(), Bo
         "attach" => screen::attach(&config, target)?,
         "recover" => {
             let id = opts.id.as_deref().ok_or("--id required")?;
-            let result = screen::recover(&config, id)?;
+            let result = screen::recover_checked(&config, id, opts.expected_session.as_deref().zip(opts.expected_ticks))?;
             println!("screen_recover=ok project_id={} old_session_id={} archive={} new_state=not_registered", result.project_id, result.old_session_id, result.archive_path.display());
         }
         _ => return Err("unknown screen subcommand".into()),
@@ -638,7 +667,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     }
     if group == "workspace" {
         let subcommand = args.next().ok_or("missing workspace subcommand")?;
-        if !matches!(subcommand.as_str(), "bootstrap" | "adopt" | "upgrade" | "ensure" | "health" | "sync-policy") {
+        if !matches!(subcommand.as_str(), "bootstrap" | "adopt" | "upgrade" | "ensure" | "health" | "sync-policy" | "patch-storage" | "queue-storage") {
             return Err("unknown workspace subcommand".into());
         }
         return run_workspace(&subcommand, args);
@@ -786,6 +815,22 @@ mod tests {
         assert!(parse_screen_options(vec!["--bridge".into(), "--approve-recover".into()].into_iter(), "recover").is_err());
         assert!(parse_screen_options(vec!["--id".into(), "k2-smb".into(), "--approve-recover".into()].into_iter(), "recover").is_ok());
         assert!(parse_screen_options(vec!["--id".into(), "k2-smb".into(), "--approve-recover".into(), "--task".into(), "oops".into()].into_iter(), "recover").is_err());
+    }
+
+    #[test]
+    fn queue_screen_start_and_recovery_bind_expected_identity() {
+        let args = |values: &[&str]| values.iter().map(|s| s.to_string()).collect::<Vec<_>>().into_iter();
+        let start = ["--id", "demo", "--anchor-only", "--approve-start", "--expect-root", "/project/root"];
+        assert_eq!(parse_screen_options(args(&start), "start").unwrap().expected_root.as_deref(),
+                   Some(Path::new("/project/root")));
+        assert!(parse_screen_options(args(&["--id", "demo", "--approve-start", "--expect-root", "/project/root"]), "start").is_err());
+        assert!(parse_screen_options(args(&["--id", "demo", "--anchor-only", "--approve-start", "--expect-root", "relative"]), "start").is_err());
+        let recover = ["--id", "demo", "--approve-recover", "--expect-session-id", "123.g2c-demo",
+                       "--expect-process-start-ticks", "456"];
+        let options = parse_screen_options(args(&recover), "recover").unwrap();
+        assert_eq!(options.expected_session.as_deref(), Some("123.g2c-demo"));
+        assert_eq!(options.expected_ticks, Some(456));
+        assert!(parse_screen_options(args(&recover[..5]), "recover").is_err());
     }
 
     #[test]

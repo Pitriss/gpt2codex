@@ -144,6 +144,52 @@ else: sys.exit(91)
         with self.assertRaisesRegex(RuntimeError, 'Executable changed'):
             project.validate_start(proof, 'plain', str(self.cwd), str(self.bin))
 
+    def test_patch_storage_returns_registry_target_and_rejects_wrong_root(self):
+        base = self.root / 'storage'
+        base.mkdir()
+        with self.config.open('a') as stream:
+            stream.write('temp_base=' + json.dumps(str(base)) + '\n')
+        ensure = [self.cli, 'workspace', 'ensure', '--id', 'plain', '--config', str(self.config)]
+        subprocess.run(ensure, check=True, capture_output=True)
+        item = {'project': 'plain'}
+        expected = {'root': str(self.cwd), 'target': str(base / 'plain/patches')}
+        self.assertEqual(queue.patches.storage_binding(self.cfg, item), expected)
+        wrong = {**self.cfg, 'project_roots': {'plain': str(self.root)}}
+        with self.assertRaisesRegex(queue.patches.PatchError, 'registered project'):
+            queue.patches.storage_binding(wrong, item)
+        link = self.cwd / '.patches'
+        link.unlink()
+        with self.assertRaisesRegex(queue.patches.PatchError, 'workspace ensure'):
+            queue.patches.storage_binding(self.cfg, item)
+
+    def test_registered_non_git_storage_without_patches(self):
+        storage = self.root / 'managed storage'
+        storage.mkdir()
+        self.config.write_text(self.config.read_text() + 'temp_base=' + json.dumps(str(storage)) + '\n')
+        for kind in ('tmp', 'log'):
+            target = storage / 'plain' / kind
+            target.mkdir(parents=True)
+            (self.cwd / ('.' + kind)).symlink_to(target)
+        binding = project.workspace_binding(self.cfg, 'plain', str(self.cwd))
+        self.assertEqual(binding['root'], str(self.cwd))
+        self.assertEqual({entry[0] for entry in binding['directories'].values()},
+                         {str(storage / 'plain' / kind) for kind in ('tmp', 'log')})
+        proof = self.proof()
+        args = screen.exec_arguments({'backend': 'project-screen', 'project': 'plain',
+            'cwd': str(self.cwd), 'mode': 'workspace-write', 'codex': str(self.bin),
+            'workspace_binding': binding, 'project_validation': proof})
+        self.assertIn('--skip-git-repo-check', args)
+        self.assertEqual(args.count('--add-dir'), 2)
+        displaced = storage / 'plain' / 'log'
+        displaced.rename(displaced.with_name('old-log'))
+        displaced.mkdir()
+        with self.assertRaisesRegex(RuntimeError, 'changed since approval'):
+            project.require_workspace_binding(binding, 'plain', str(self.cwd), self.cfg)
+        displaced.rmdir()
+        displaced.symlink_to(storage / 'plain' / 'tmp')
+        with self.assertRaisesRegex(RuntimeError, 'storage is not a directory'):
+            project.workspace_binding(self.cfg, 'plain', str(self.cwd))
+
     def test_standard_never_skips_or_probes_help(self):
         subprocess.run(['/usr/bin/git', 'init', '-q', str(self.cwd)], check=True,
                        env={'HOME': str(self.home), 'PATH': '/usr/bin:/bin'})

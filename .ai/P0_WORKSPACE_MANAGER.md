@@ -1,22 +1,37 @@
 # P0-E: Managed Workspace bootstrap (local CLI only)
 
-## Shared policy v2 synchronization
+## Shared policy synchronization
 
-Global rules are versioned and read by Codex before each new or resumed managed task. A newly bootstrapped workspace receives the approved v2 block from `templates/CODEX_GLOBAL.md`. Existing installations require an operator-approved `gpt2codex workspace sync-policy --id gpt2codex` command; it validates known v1/v2 blocks, appends missing versions, preserves unrelated user text, and stops on unexpected edits inside a managed block. This does not grant remote MCP write access.
+Codex reads the versioned rules before each new or resumed managed task.
+A newly bootstrapped workspace receives V1, V2 and V3 from the template.
+V3 supersedes earlier workspace examples. For an existing installation,
+run the following explicitly from the repository root with the updated CLI.
+
+```sh
+./target/release/gpt2codex workspace sync-policy --id gpt2codex
+```
+
+The command validates the existing managed blocks, appends missing versions
+and preserves user text. Unexpected edits inside a managed block stop the
+sync. Repeating the command with all versions installed makes no changes.
 
 
 ## Accepted behavior
 
 The bridge owns managed-project bootstrap and persistent project configuration.
-Codex reads instructions, but **does not** create `.tmp` / `.log` symlinks,
-Git identity settings, checkout configuration, or shared rules.
+Codex uses existing project-relative `.tmp/`, `.log/` and `.patches/` when
+needed by the task. A missing or unusable path or failed operation ends the
+task immediately with the specific error. Codex uses paths directly, without
+target discovery, additional preflight, repair, redirection or requests for
+bootstrap. Normal work files and subdirectories are permitted within approved
+scope. Patches are never automatically deleted.
 
 The first managed project is this repository:
 
 - `project_id = gpt2codex`
 - Current local directory: `gpt2codex`, located directly under `project_dir` (GitHub naming is independent of the local checkout).
 - GitHub target: `Pitriss/gpt2codex` (rename authorized; verify the result before treating the target as current).
-- Private work areas: `./.tmp -> /tmp/gpt2codex/tmp` and `./.log -> /tmp/gpt2codex/log`
+- Private work areas: `.tmp/`, `.log/` and `.patches/` backed by the configured storage base
 - Shared rules: `<project_dir>/.ai/`
 - Persistent global configuration: `$XDG_CONFIG_HOME/chatgpt2codex/config.toml` (with fallback to `~/.config`)
 - Per-project configuration: `.../chatgpt2codex/projects/gpt2codex.toml`
@@ -46,14 +61,12 @@ and shared rules are not overwritten. The bootstrap creates the global TOML
 if missing and registers only the expressly requested project; it does **not**
 automatically enroll neighboring repositories.
 
-The exact `/tmp/<projectid>` location is deliberate. The bridge checks that
-`/tmp` is a genuine sticky directory, the project work directory and its
-`tmp` and `log` subdirectories are owned by the current user with mode `0700`,
-and `.tmp` / `.log` are symlinks to the **exact** authorized destinations.
-Conflicts abort the operation without overwriting the conflicting object.
-If tmpfs is cleared on reboot, `workspace ensure` recreates the missing targets.
+The bridge validates the configured `workspace.temp_base` (`/tmp` by
+default), private per-project directories and exact authorized destinations
+for managed links. Conflicts abort the operation. After volatile storage loss,
+an operator can run `workspace ensure` to recreate missing infrastructure.
 
-The bridge also appends `/.tmp`, `/.log`, and `/.ai/.project_codex.md` to the
+The bridge also appends `/.tmp`, `/.log`, `/.patches` and `/.ai/.project_codex.md` to the
 **local** `.git/info/exclude`, preserving existing content. No `.gitignore`
 change is required. Existing Git identity values are retained if correct;
 conflicting values cause a hard error rather than silent replacement.

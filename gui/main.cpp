@@ -9,6 +9,7 @@
 
 #include <QAction>
 #include <QDialog>
+#include <QDialogButtonBox>
 #include <QJsonDocument>
 #include <QJsonArray>
 #include <QJsonObject>
@@ -39,6 +40,8 @@
 #include <QMenu>
 #include <QComboBox>
 #include <QFormLayout>
+#include <QHeaderView>
+#include <QLineEdit>
 #include <QSpinBox>
 #include <QPluginLoader>
 #include <QLibrary>
@@ -51,6 +54,7 @@
 #include <QPixmap>
 #include <QPushButton>
 #include <QRegularExpression>
+#include <QScrollBar>
 #include <QSet>
 #include <QSettings>
 #include <QStandardPaths>
@@ -69,6 +73,7 @@
 #include <QSystemTrayIcon>
 #include <QTabBar>
 #include <QTabWidget>
+#include <QTableWidget>
 #include <QTimer>
 #include <QTemporaryDir>
 #include <QVBoxLayout>
@@ -1177,6 +1182,435 @@ bool activeQueueRow(const QJsonObject &row) {
         || status == "running" || status == "unknown";
 }
 
+QString queueTaskWithPatches(const QJsonObject &detail) {
+    QStringList attachments;
+    const auto block = detail.value("patch_block").toString();
+    for (const auto &value : detail.value("patches").toArray()) {
+        const auto patch = value.toObject();
+        attachments << QStringLiteral("%1 · SHA-256 %2")
+            .arg(patch.value("name").toString(), patch.value("sha256").toString());
+    }
+    if (!block.isEmpty()) {
+        attachments << QStringLiteral("Přílohy blokovány · %1").arg(block);
+        for (const auto &value : detail.value("previous_patches").toArray()) {
+            const auto patch = value.toObject();
+            attachments << QStringLiteral("Dříve ověřeno · %1 · SHA-256 %2")
+                .arg(patch.value("name").toString(), patch.value("sha256").toString());
+        }
+        for (const auto &value : detail.value("patch_refs").toArray()) {
+            attachments << value.toObject().value("reference").toString();
+        }
+    } else if (!attachments.isEmpty()) {
+        attachments.prepend(QStringLiteral("Přílohy ověřené proti GitHubu"));
+    }
+    const auto task = detail.value("task").toString();
+    return attachments.isEmpty() ? task : attachments.join(u'\n') + QStringLiteral("\n\n") + task;
+}
+
+class QueueRulesDialog final : public QDialog {
+public:
+    using Reply = std::function<void(bool, const QByteArray &)>;
+    using Request = std::function<void(const QStringList &, Reply, const QByteArray &)>;
+
+    QueueRulesDialog(QWidget *parent, QString project, Request request)
+        : QDialog(parent), project_(std::move(project)), request_(std::move(request)) {
+        setObjectName("queueRulesDialog");
+        setWindowTitle(QStringLiteral("Příkazová pravidla • %1").arg(project_));
+        setAttribute(Qt::WA_DeleteOnClose);
+        resize(740, 475);
+        auto *layout = new QVBoxLayout(this);
+        auto *help = new QLabel(QStringLiteral(
+            "Zadej přesný prefix argumentů jako seznam JSON, například [\"git\", \"push\"], "
+            "[\"git\", \"commit\"] nebo [\"adb\", \"install\"]. Výchozí odebere vlastní pravidlo. "
+            "Dále platí sandbox a ostatní pravidla. Vyžadovat schválení v automatické úloze znamená odmítnutí. "
+            "Ruční relace používá vlastní režim schvalování.\n\n"
+            "Místní soubor pravidel sdílí i důvěryhodné ruční relace Codexu v projektu. Pravidla se projeví "
+            "při novém spuštění nebo obnovení po načtení projektové vrstvy. Posuzují přímé příkazové "
+            "prefixy. Spuštění procesů na úrovni OS ani uvnitř skriptů neblokují."), this);
+        help->setWordWrap(true);
+        layout->addWidget(help);
+        table_ = new QTableWidget(0, 2, this);
+        table_->setObjectName("rulesTable");
+        table_->setHorizontalHeaderLabels({QStringLiteral("Prefix argumentů"), QStringLiteral("Rozhodnutí")});
+        table_->horizontalHeader()->setSectionResizeMode(0, QHeaderView::Stretch);
+        table_->horizontalHeader()->setSectionResizeMode(1, QHeaderView::ResizeToContents);
+        layout->addWidget(table_);
+        auto *rows = new QHBoxLayout;
+        add_ = new QPushButton(QStringLiteral("Přidat řádek"), this);
+        add_->setObjectName("rulesAdd");
+        remove_ = new QPushButton(QStringLiteral("Odebrat vybraný řádek"), this);
+        remove_->setObjectName("rulesRemove");
+        rows->addWidget(add_);
+        rows->addWidget(remove_);
+        rows->addStretch();
+        layout->addLayout(rows);
+        status_ = new QLabel(this);
+        status_->setObjectName("rulesStatus");
+        status_->setTextFormat(Qt::PlainText);
+        status_->setWordWrap(true);
+        layout->addWidget(status_);
+        auto *buttons = new QDialogButtonBox(QDialogButtonBox::Close, this);
+        close_ = buttons->button(QDialogButtonBox::Close);
+        reload_ = buttons->addButton(QStringLiteral("Načíst pravidla znovu"), QDialogButtonBox::ResetRole);
+        save_ = buttons->addButton(QStringLiteral("Uložit pouze místní pravidla"), QDialogButtonBox::ActionRole);
+        save_->setObjectName("rulesSave");
+        save_->setAutoDefault(false);
+        layout->addWidget(buttons);
+        connect(close_, &QPushButton::clicked, this, &QueueRulesDialog::reject);
+        connect(reload_, &QPushButton::clicked, this, [this] { if (discard()) { load(); } });
+        connect(save_, &QPushButton::clicked, this, [this] { save(); });
+        connect(add_, &QPushButton::clicked, this, [this] { append({}, {})->setFocus(); });
+        connect(remove_, &QPushButton::clicked, this, [this] {
+            if (table_->currentRow() >= 0) { table_->removeRow(table_->currentRow()); changed(); }
+        });
+        connect(table_, &QTableWidget::currentCellChanged, this, [this] { controls(); });
+        load();
+    }
+
+protected:
+    void reject() override { if (!saving_ && discard()) { QDialog::reject(); } }
+
+private:
+    void controls() {
+        const bool editable = !busy_ && !revision_.isEmpty();
+        table_->setEnabled(editable);
+        add_->setEnabled(editable && table_->rowCount() < 64);
+        remove_->setEnabled(editable && table_->currentRow() >= 0);
+        save_->setEnabled(editable && dirty_);
+        reload_->setEnabled(!busy_);
+        close_->setEnabled(!saving_);
+    }
+
+    void changed() { dirty_ = true; controls(); }
+
+    QLineEdit *append(const QString &prefix, const QString &decision) {
+        const int row = table_->rowCount();
+        table_->insertRow(row);
+        auto *edit = new QLineEdit(prefix, table_);
+        edit->setPlaceholderText(QStringLiteral("[\"git\", \"push\"]"));
+        edit->setMaxLength(32768);
+        table_->setCellWidget(row, 0, edit);
+        auto *choice = new QComboBox(table_);
+        choice->addItem(QStringLiteral("Výchozí"), QStringLiteral("default"));
+        choice->addItem(QStringLiteral("Vyžadovat schválení"), QStringLiteral("prompt"));
+        choice->addItem(QStringLiteral("Zakázat"), QStringLiteral("forbidden"));
+        choice->setCurrentIndex(qMax(0, choice->findData(decision)));
+        table_->setCellWidget(row, 1, choice);
+        table_->setCurrentCell(row, 0);
+        connect(edit, &QLineEdit::textChanged, this, [this] { changed(); });
+        connect(choice, &QComboBox::currentIndexChanged, this, [this] { changed(); });
+        changed();
+        return edit;
+    }
+
+    bool discard() {
+        return !dirty_ || QMessageBox::question(this, windowTitle(),
+            QStringLiteral("Zahodit neuložené změny pravidel?"), QMessageBox::Discard | QMessageBox::Cancel,
+            QMessageBox::Cancel) == QMessageBox::Discard;
+    }
+
+    void query(QStringList args, const QByteArray &input = {}) {
+        args.prepend(project_);
+        args.prepend(QStringLiteral("project-rules"));
+        const QPointer<QueueRulesDialog> self(this);
+        request_(args, [self](bool ok, const QByteArray &raw) {
+            if (!self) { return; }
+            const auto reply = QJsonDocument::fromJson(raw).object();
+            const auto revision = reply.value("revision").toString();
+            if (ok && revision.size() == 64 && reply.value("rules").isArray()) {
+                self->revision_ = revision;
+                self->table_->setRowCount(0);
+                const auto rows = reply.value("rules").toArray();
+                for (const auto &value : rows) {
+                    const auto row = value.toObject();
+                    self->append(QString::fromUtf8(QJsonDocument(row.value("prefix").toArray())
+                                                       .toJson(QJsonDocument::Compact)),
+                                 row.value("decision").toString());
+                }
+                const auto status = reply.value("status").toString();
+                self->status_->setText(!status.isEmpty() ? status : rows.isEmpty()
+                    ? QStringLiteral("Projekt nemá vlastní příkazová pravidla.")
+                    : self->saving_ ? QStringLiteral("Místní pravidla uložena. Projektová vrstva a syntaxe ověřeny.")
+                                    : QStringLiteral("Projektová vrstva a syntaxe ověřeny."));
+                self->dirty_ = false;
+            } else {
+                const auto error = reply.value("error").toString();
+                self->status_->setText(error.isEmpty() ? QStringLiteral("Místní kontrola pravidel selhala.") : error);
+            }
+            self->busy_ = self->saving_ = false;
+            self->controls();
+        }, input);
+    }
+
+    void load() {
+        busy_ = true;
+        revision_.clear();
+        dirty_ = false;
+        table_->setRowCount(0);
+        status_->setText(QStringLiteral("Načítám místní pravidla…"));
+        controls();
+        query({});
+    }
+
+    void save() {
+        QJsonArray rows;
+        for (int row = 0; row < table_->rowCount(); ++row) {
+            const auto *choice = static_cast<QComboBox *>(table_->cellWidget(row, 1));
+            const auto decision = choice->currentData().toString();
+            if (decision == QStringLiteral("default")) { continue; }
+            const auto *edit = static_cast<QLineEdit *>(table_->cellWidget(row, 0));
+            const auto prefix = QJsonDocument::fromJson(edit->text().toUtf8());
+            if (!prefix.isArray() || prefix.array().isEmpty()) {
+                status_->setText(QStringLiteral("Řádek %1 vyžaduje neprázdný seznam argumentů JSON.").arg(row + 1));
+                return;
+            }
+            rows.append(QJsonObject{{"prefix", prefix.array()}, {"decision", decision}});
+        }
+        if (QMessageBox::question(this, windowTitle(),
+                QStringLiteral("Uložit místní pravidla i pro nové nebo obnovené důvěryhodné ruční relace v tomto projektu?"),
+                QMessageBox::Yes | QMessageBox::Cancel, QMessageBox::Cancel) != QMessageBox::Yes) { return; }
+        busy_ = saving_ = true;
+        controls();
+        query({QStringLiteral("--save"), QStringLiteral("--revision"), revision_},
+              QJsonDocument(rows).toJson(QJsonDocument::Compact));
+    }
+
+    QString project_, revision_;
+    Request request_;
+    QTableWidget *table_;
+    QLabel *status_;
+    QPushButton *add_, *remove_, *save_, *reload_, *close_;
+    bool busy_ = false, saving_ = false, dirty_ = false;
+};
+
+class QueuePermissionsDialog final : public QDialog {
+public:
+    using Reply = QueueRulesDialog::Reply;
+    using Request = QueueRulesDialog::Request;
+
+    QueuePermissionsDialog(QWidget *parent, QString selectedProject, Request request)
+        : QDialog(parent), request_(std::move(request)) {
+        setObjectName(QStringLiteral("queuePermissionsDialog"));
+        setWindowTitle(QStringLiteral("Oprávnění projektu"));
+        setAttribute(Qt::WA_DeleteOnClose);
+        resize(580, 520);
+        auto *layout = new QVBoxLayout(this);
+        auto *form = new QFormLayout;
+        layout->addLayout(form);
+        project_ = new QComboBox(this);
+        project_->setObjectName("permissionsProject");
+        form->addRow(QStringLiteral("Projekt"), project_);
+        preapproval_ = new QCheckBox(QStringLiteral("Povolit předběžně schválené úlohy"), this);
+        preapproval_->setObjectName("permissionsPreapproval");
+        form->addRow(preapproval_);
+        patch_ = new QCheckBox(QStringLiteral("Povolit stahování a aplikaci patchů z Issue"), this);
+        patch_->setObjectName("permissionsPatch");
+        form->addRow(patch_);
+        mode_ = new QComboBox(this);
+        mode_->setObjectName("permissionsMode");
+        mode_->addItem(QStringLiteral("Pouze čtení"), QStringLiteral("read-only"));
+        mode_->addItem(QStringLiteral("Zápis v pracovním prostoru"), QStringLiteral("workspace-write"));
+        form->addRow(QStringLiteral("Nejvyšší režim předběžně schválené úlohy"), mode_);
+        network_ = new QCheckBox(QStringLiteral("Povolit obecný přístup k síti"), this);
+        network_->setObjectName("permissionsNetwork");
+        form->addRow(network_);
+        const QString labels[] = {QStringLiteral("Další adresáře pro čtení"),
+            QStringLiteral("Další adresáře pro zápis"), QStringLiteral("Zakázané cesty")};
+        for (int i = 0; i < 3; ++i) {
+            paths_[i] = new QPlainTextEdit(this);
+            paths_[i]->setObjectName(pathKey(i));
+            paths_[i]->setPlaceholderText(QStringLiteral("Jedna absolutní cesta na řádek"));
+            paths_[i]->setMaximumHeight(64);
+            form->addRow(labels[i], paths_[i]);
+            connect(paths_[i], &QPlainTextEdit::textChanged, this, [this] { updateControls(); });
+        }
+        auto *help = new QLabel(QStringLiteral(
+            "Adresáře pro čtení doplňují výchozí přístup Codexu. Přílohy vyžadují úlohu s povoleným zápisem. "
+            "Při uložení režimu pouze pro čtení se další cesty pro zápis odeberou."), this);
+        help->setWordWrap(true);
+        layout->addWidget(help);
+        rules_ = new QPushButton(QStringLiteral("Místní příkazová pravidla…"), this);
+        rules_->setObjectName("permissionsRules");
+        layout->addWidget(rules_);
+        connect(rules_, &QPushButton::clicked, this, [this] {
+            auto *editor = new QueueRulesDialog(this, currentProject_, request_);
+            editor->open();
+        });
+        status_ = new QLabel(this);
+        status_->setObjectName("permissionsStatus");
+        status_->setWordWrap(true);
+        layout->addWidget(status_);
+        auto *buttons = new QDialogButtonBox(QDialogButtonBox::Save | QDialogButtonBox::Cancel, this);
+        save_ = buttons->button(QDialogButtonBox::Save);
+        save_->setObjectName("permissionsSave");
+        save_->setText(QStringLiteral("Uložit"));
+        cancel_ = buttons->button(QDialogButtonBox::Cancel);
+        cancel_->setText(QStringLiteral("Zavřít"));
+        reload_ = buttons->addButton(QStringLiteral("Načíst znovu"), QDialogButtonBox::ResetRole);
+        reload_->setObjectName("permissionsReload");
+        layout->addWidget(buttons);
+        connect(save_, &QPushButton::clicked, this, [this] { save(); });
+        connect(cancel_, &QPushButton::clicked, this, &QDialog::reject);
+        connect(reload_, &QPushButton::clicked, this, [this] {
+            if (discardDraft()) { load(project_->currentText()); }
+        });
+        connect(preapproval_, &QCheckBox::toggled, this, [this] { updateControls(); });
+        connect(patch_, &QCheckBox::toggled, this, [this] { updateControls(); });
+        connect(network_, &QCheckBox::toggled, this, [this] { updateControls(); });
+        connect(mode_, &QComboBox::currentIndexChanged, this, [this] { updateControls(); });
+        connect(project_, &QComboBox::currentTextChanged, this, [this](const QString &project) {
+            if (discardDraft()) { load(project); }
+            else {
+                const QSignalBlocker block(project_);
+                project_->setCurrentText(currentProject_);
+            }
+        });
+        updateControls();
+        query({}, [this, selectedProject](bool ok, const QByteArray &raw) {
+            const auto projects = QJsonDocument::fromJson(raw).array();
+            if (!ok || projects.isEmpty()) {
+                status_->setText(QStringLiteral("Místní seznam projektů se nepodařilo načíst."));
+                return;
+            }
+            {
+                const QSignalBlocker block(project_);
+                for (const auto &project : projects) { project_->addItem(project.toString()); }
+                const int selected = project_->findText(selectedProject);
+                project_->setCurrentIndex(qMax(0, selected));
+            }
+            load(project_->currentText());
+        });
+    }
+
+protected:
+    void reject() override {
+        if (!saving_ && discardDraft()) { QDialog::reject(); }
+    }
+
+private:
+    static QString pathKey(int index) {
+        return QStringList{QStringLiteral("read_dirs"), QStringLiteral("write_dirs"),
+                           QStringLiteral("deny_paths")}.at(index);
+    }
+
+    void query(QStringList args, Reply reply, const QByteArray &input = {}) {
+        args.prepend(QStringLiteral("project-permissions"));
+        const QPointer<QueuePermissionsDialog> self(this);
+        request_(args, [self, reply = std::move(reply)](bool ok, const QByteArray &raw) {
+            if (self) { reply(ok, raw); }
+        }, input);
+    }
+
+    QJsonObject draft() const {
+        QJsonObject sandbox{{"mode", mode_->currentData().toString()}, {"network", network_->isChecked()}};
+        for (int i = 0; i < 3; ++i) {
+            auto lines = paths_[i]->document()->toRawText().split(QChar::ParagraphSeparator, Qt::SkipEmptyParts);
+            if (i == 1 && mode_->currentData().toString() == QStringLiteral("read-only")) { lines.clear(); }
+            lines.removeDuplicates();
+            lines.sort(Qt::CaseSensitive);
+            sandbox.insert(pathKey(i), QJsonArray::fromStringList(lines));
+        }
+        return {{"preapproval", preapproval_->isChecked()}, {"patch", patch_->isChecked()}, {"sandbox", sandbox}};
+    }
+
+    bool dirty() const { return !revision_.isEmpty() && draft() != loaded_; }
+
+    bool discardDraft() {
+        return !dirty() || QMessageBox::question(this, windowTitle(),
+            QStringLiteral("Zahodit neuložené změny?"), QMessageBox::Discard | QMessageBox::Cancel,
+            QMessageBox::Cancel) == QMessageBox::Discard;
+    }
+
+    void updateControls() {
+        const bool editable = !busy_ && !revision_.isEmpty();
+        const bool profile = editable && preapproval_->isChecked();
+        project_->setEnabled(!busy_ && project_->count() > 0);
+        preapproval_->setEnabled(editable);
+        patch_->setEnabled(editable);
+        mode_->setEnabled(profile);
+        network_->setEnabled(profile);
+        paths_[0]->setEnabled(profile);
+        paths_[1]->setEnabled(profile && mode_->currentData().toString() == QStringLiteral("workspace-write"));
+        paths_[2]->setEnabled(profile);
+        save_->setEnabled(editable && !conflict_ && dirty());
+        reload_->setEnabled(!busy_ && !project_->currentText().isEmpty());
+        rules_->setEnabled(!busy_ && !currentProject_.isEmpty());
+        cancel_->setEnabled(!saving_);
+    }
+
+    bool apply(const QByteArray &raw) {
+        auto policy = QJsonDocument::fromJson(raw).object();
+        const auto revision = policy.take("revision").toString();
+        const auto sandbox = policy.value("sandbox").toObject();
+        const int mode = mode_->findData(sandbox.value("mode").toString());
+        if (revision.size() != 64 || mode < 0 || !policy.value("preapproval").isBool()
+                || !policy.value("patch").isBool() || !sandbox.value("network").isBool()) { return false; }
+        for (int i = 0; i < 3; ++i) {
+            if (!sandbox.value(pathKey(i)).isArray()) { return false; }
+        }
+        mode_->setCurrentIndex(mode);
+        preapproval_->setChecked(policy.value("preapproval").toBool());
+        patch_->setChecked(policy.value("patch").toBool());
+        network_->setChecked(sandbox.value("network").toBool());
+        for (int i = 0; i < 3; ++i) {
+            QStringList lines;
+            for (const auto &line : sandbox.value(pathKey(i)).toArray()) { lines.append(line.toString()); }
+            paths_[i]->setPlainText(lines.join(u'\n'));
+        }
+        revision_ = revision;
+        loaded_ = draft();
+        return true;
+    }
+
+    void load(const QString &project) {
+        currentProject_ = project;
+        revision_.clear();
+        conflict_ = false;
+        busy_ = true;
+        status_->setText(QStringLiteral("Načítám oprávnění projektu…"));
+        updateControls();
+        query({project}, [this](bool ok, const QByteArray &raw) {
+            status_->setText(ok && apply(raw) ? QString()
+                : QStringLiteral("Místní nastavení se nepodařilo načíst."));
+            busy_ = false;
+            updateControls();
+        });
+    }
+
+    void save() {
+        if (!dirty() || busy_ || conflict_) { return; }
+        saving_ = busy_ = true;
+        status_->setText(QStringLiteral("Ukládám oprávnění projektu…"));
+        updateControls();
+        query({currentProject_, QStringLiteral("--save"), QStringLiteral("--revision"), revision_},
+              [this](bool ok, const QByteArray &raw) {
+            const auto error = QJsonDocument::fromJson(raw).object().value("error").toString();
+            conflict_ = error == QStringLiteral("revision_conflict") || error == QStringLiteral("recovery_required");
+            if (ok && apply(raw)) {
+                status_->setText(QStringLiteral("Oprávnění projektu uloženo."));
+            } else if (error == QStringLiteral("recovery_required")) {
+                status_->setText(QStringLiteral("Ověř místní konfiguraci a její dočasnou kopii. Potom načti aktuální stav."));
+            } else if (conflict_) {
+                status_->setText(QStringLiteral("Nastavení se mezitím změnilo. Načti aktuální stav."));
+            } else {
+                status_->setText(QStringLiteral("Uložení odmítnuto. Ověř platnost cest a registraci projektu."));
+            }
+            saving_ = busy_ = false;
+            updateControls();
+        }, QJsonDocument(draft()).toJson(QJsonDocument::Compact));
+    }
+
+    Request request_;
+    QComboBox *project_, *mode_;
+    QCheckBox *preapproval_, *patch_, *network_;
+    QPlainTextEdit *paths_[3];
+    QLabel *status_;
+    QPushButton *save_, *reload_, *cancel_, *rules_;
+    QString currentProject_, revision_;
+    QJsonObject loaded_;
+    bool busy_ = false, saving_ = false, conflict_ = false;
+};
+
 // GitHub Queue is an operator inbox. It never creates a Codex terminal,
 // changes a screen window or starts a task. An explicit GUI approval is bound
 // to the complete freshly verified remote Issue SHA-256 by the local CLI.
@@ -1210,6 +1644,10 @@ public:
         list_->setWordWrap(false);
         list_->setTextElideMode(Qt::ElideRight);
         leftLayout->addWidget(list_, 1);
+        auto *permissions = new QPushButton(QStringLiteral("Oprávnění projektu…"), left);
+        permissions->setObjectName(QStringLiteral("queueProjectPermissions"));
+        leftLayout->addWidget(permissions);
+        connect(permissions, &QPushButton::clicked, this, [this] { openProjectPermissions(); });
 
         auto *right = new QWidget(split);
         right->setMinimumWidth(320);
@@ -1360,8 +1798,16 @@ private:
     QString queueCli() const {
         return QFileInfo(options_.queueHelper).dir().filePath(QStringLiteral("gpt2codex-github-queue.py"));
     }
+    void openProjectPermissions() {
+        auto *dialog = new QueuePermissionsDialog(this, selected().value("project").toString(),
+            [this](const QStringList &args, QueuePermissionsDialog::Reply reply, const QByteArray &input) {
+                query(queueCli(), args, std::move(reply), input);
+            });
+        connect(dialog, &QDialog::finished, this, [this] { loadSelectedDetail(); });
+        dialog->open();
+    }
     void query(const QString &script, const QStringList &args,
-               std::function<void(bool, const QByteArray &)> callback) {
+               std::function<void(bool, const QByteArray &)> callback, const QByteArray &input = {}) {
         auto *proc = new QProcess(this);
         proc->setObjectName(QStringLiteral("queueMetadataQuery"));
         auto complete = std::make_shared<bool>(false);
@@ -1378,7 +1824,12 @@ private:
             });
         connect(proc, &QProcess::errorOccurred, this,
             [done](QProcess::ProcessError) { done(false); });
-        QTimer::singleShot(script == queueCli() && args.value(0) != QStringLiteral("gui-list") ? 15000 : 5000, proc, [proc] {
+        const auto verb = args.value(0);
+        const int timeout = verb == QStringLiteral("gui-approve") ? 240000
+            : verb == QStringLiteral("gui-detail") ? 120000
+            : verb == QStringLiteral("project-permissions") ? 15000
+            : verb == QStringLiteral("project-rules") ? 30000 : 5000;
+        QTimer::singleShot(timeout, proc, [proc] {
             if (proc->state() != QProcess::NotRunning) { proc->kill(); }
         });
         QStringList argv{QStringLiteral("-B"), script};
@@ -1389,6 +1840,12 @@ private:
             argv << QStringLiteral("--repo-root") << options_.queueRepoRoot;
         }
         argv << args;
+        if (!input.isEmpty()) {
+            connect(proc, &QProcess::started, proc, [proc, input] {
+                proc->write(input);
+                proc->closeWriteChannel();
+            });
+        }
         proc->start(python_, argv);
     }
     void finishRefresh(const QList<QJsonObject> &rows, bool jobsOk) {
@@ -1477,7 +1934,6 @@ private:
                 } else {
                     verified_ = obj;
                     header_->setText(QStringLiteral("#%1 · %2").arg(number).arg(obj.value("title").toString()));
-                    task_->setPlainText(obj.value("task").toString());
                     QString info = QStringLiteral("Projekt: %1 · Stav: %2 · Režim: %3\nSHA-256: %4")
                         .arg(obj.value("project").toString(), obj.value("status").toString(),
                              obj.value("mode").toString(), obj.value("digest").toString());
@@ -1488,6 +1944,7 @@ private:
                     } else if (obj.value("review_state").toString() == QStringLiteral("claimed_unverified")) {
                         info += QStringLiteral("\nÚloha už byla převzata. Stav vykonávání vyžaduje ruční ověření; automatické Resume není dostupné.");
                     }
+                    task_->setPlainText(queueTaskWithPatches(obj));
                     metadata_->setText(info);
                 }
                 approval_->setChecked(false);
@@ -1503,9 +1960,10 @@ private:
         const bool open = verified_.value("remote_state").toString() == QStringLiteral("open");
         const bool pending = same && open && status == QStringLiteral("pending");
         const bool unclaimed = same && open && status == QStringLiteral("approved-project-screen");
-        const bool allowed = op == QStringLiteral("approve") || op == QStringLiteral("reject")
-            ? pending : op == QStringLiteral("resume")
-            ? unclaimed && verified_.value("block").isObject()
+        const bool patchReady = verified_.value("patch_block").toString().isEmpty();
+        const bool allowed = op == QStringLiteral("approve") ? pending && patchReady
+            : op == QStringLiteral("reject") ? pending : op == QStringLiteral("resume")
+            ? unclaimed && patchReady && verified_.value("block").isObject()
             : op == QStringLiteral("discard") ? unclaimed
             : op == QStringLiteral("info") ? visible : false;
         action_->setEnabled(visible);
@@ -1538,6 +1996,8 @@ private:
         }
         if (!approval_->isChecked() || !confirm_->isEnabled()) { return; }
         const auto status = job.value("status").toString();
+        if ((action == QStringLiteral("approve") || action == QStringLiteral("resume"))
+                && !job.value("patch_block").toString().isEmpty()) { return; }
         if ((action == QStringLiteral("approve") || action == QStringLiteral("reject"))
                 && status != QStringLiteral("pending")) { return; }
         if ((action == QStringLiteral("resume") || action == QStringLiteral("discard"))
@@ -1605,11 +2065,23 @@ public:
         state_->setWordWrap(true);
         state_->setTextFormat(Qt::PlainText);
         layout->addWidget(state_);
+        followLog_ = new QPushButton(QStringLiteral("Follow log"), this);
+        followLog_->setObjectName(QStringLiteral("queueActivityFollowLog"));
+        followLog_->setCheckable(true);
+        followLog_->setChecked(true);
+        followLog_->setToolTip(QStringLiteral("Při aktualizaci posouvá výpis na nejnovější události."));
+        layout->addWidget(followLog_, 0, Qt::AlignLeft);
         events_ = new QPlainTextEdit(this);
         events_->setObjectName(QStringLiteral("queueActivityEvents"));
         events_->setReadOnly(true);
         events_->setPlaceholderText(QStringLiteral("Čekám na první události Codexu…"));
         layout->addWidget(events_, 1);
+        connect(followLog_, &QPushButton::toggled, this, [this](bool checked) {
+            if (checked) {
+                auto *scroll = events_->verticalScrollBar();
+                scroll->setValue(scroll->maximum());
+            }
+        });
         auto *note = new QLabel(QStringLiteral("Pouze typy událostí. Příkazy, výstupy, prompty a obsah souborů se nezobrazují."), this);
         note->setWordWrap(true);
         layout->addWidget(note);
@@ -1643,12 +2115,18 @@ public:
             if (value.isString()) { entries << value.toString(); }
         }
         const QString content = entries.join('\n');
-        if (events_->toPlainText() != content) { events_->setPlainText(content); }
+        if (events_->toPlainText() != content) {
+            auto *scroll = events_->verticalScrollBar();
+            const int previousPosition = scroll->value();
+            events_->setPlainText(content);
+            scroll->setValue(followLog_->isChecked() ? scroll->maximum() : previousPosition);
+        }
     }
 private:
     int number_;
     QString project_, title_;
     QLabel *header_ = nullptr, *state_ = nullptr;
+    QPushButton *followLog_ = nullptr;
     QPlainTextEdit *events_ = nullptr;
 };
 

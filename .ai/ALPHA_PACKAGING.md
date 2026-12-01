@@ -132,7 +132,10 @@ The compare API's 300-file bound is handled conservatively. See the
 Quick CI uses the same pinned Debian 13 repositories with Rust/Cargo, Python,
 binutils and static tooling, without Qt/KF6 development packages. It runs all
 Rust targets, `gpt2codex-alpha-test.py --light`, CI regression tests, source
-audit, Python/shell syntax, pinned Actionlint and Debian yamllint. The full
+audit, Python/shell syntax, pinned Actionlint and Debian yamllint. The quick
+and full CI paths run offline sandbox profile tests in the main Queue suite
+and the offline `RulesTests` class. Native Codex sandbox and rule-loader
+probes require an explicit host run. The full
 packaging invocation retains every test; only the Qt/CMake dependency check
 moves out of the quick lane. No test is marked ignored or deleted.
 

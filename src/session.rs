@@ -407,7 +407,7 @@ pub fn start_with_attention(
     };
     if !workspace::health(config, project_id)
         .map_err(|_| err("workspace health failed"))?
-        .ready()
+        .ready_for_session()
     {
         return Err(err("workspace is not ready"));
     }

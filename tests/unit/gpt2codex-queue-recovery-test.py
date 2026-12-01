@@ -68,6 +68,7 @@ class RecoveryTests(unittest.TestCase):
         self.history = []
         self.alive = False
         self.recovered = False
+        self.started = False
         self.prepared = False
         self.noop = False
         self.anchor = {'pid': 222, 'number': 0}
@@ -81,21 +82,28 @@ class RecoveryTests(unittest.TestCase):
         def fake_cli(proof, project_id, action, *flags):
             self.history.append((action, flags))
             if action == 'recover':
-                self.assertEqual(flags, ('--approve-recover',))
+                self.assertEqual(flags, ('--approve-recover', '--expect-session-id', self.old_session,
+                                         '--expect-process-start-ticks', '10'))
                 self.recovered = True
                 return 'screen_recover=ok'
             if action == 'start':
-                self.assertTrue(self.recovered)
-                self.assertEqual(flags, ('--anchor-only', '--approve-start', '--task', 'Queue anchor'))
-                self.prepared = True
+                self.assertEqual(flags, ('--anchor-only', '--approve-start', '--expect-root',
+                                         self.root, '--task', 'Queue anchor'))
+                self.started = True
                 return 'project_id=k2-smb state=detached'
             raise AssertionError('unexpected CLI verb')
 
+        self.anchor_file = Path(self.root) / 'k2-smb.json'
+        self.anchor_file.touch()
+        self.register = mock.Mock(side_effect=self.register_anchor)
         for name, value in [('anchor_ready', anchor_ready),
-                             ('_anchor_file', lambda _s, _p: Path(self.root) / 'k2-smb.json'),
+                             ('_anchor_file', lambda _s, _p: self.anchor_file),
                              ('_old_process_gone', lambda *_args: not self.alive),
                              ('validate_start', lambda *_args: 'standard'),
-                             ('prepare_anchor', lambda *_args: None),
+                             ('_no_external_codex', mock.Mock()),
+                             ('workspace_binding', mock.Mock()),
+                             ('ProjectBusy', type('ProjectBusy', (RuntimeError,), {})),
+                             ('prepare_anchor', self.register),
                              ('pinned_executable', lambda *_args: contextlib.nullcontext({}))]:
             setattr(project, name, value)
         slots.read = lambda *_args: copy.deepcopy(self.old)
@@ -107,9 +115,17 @@ class RecoveryTests(unittest.TestCase):
         self.status_patcher.start()
         self.addCleanup(self.status_patcher.stop)
 
+    def register_anchor(self, store, project_id, root, *, expected_session):
+        self.assertEqual(expected_session, self.new_session)
+        self.prepared = True
+
+    def empty_slot(self):
+        self.anchor_file.unlink()
+        self.status.update(state='not_registered', session_id='-')
+
     def fake_status(self, _proof, _project):
         result = self.status.copy()
-        if self.prepared:
+        if self.started:
             result.update(state='detached', session_id=self.new_session)
         elif self.recovered:
             result.update(state='not_registered', session_id='-')
@@ -117,11 +133,20 @@ class RecoveryTests(unittest.TestCase):
 
     def test_auto_recovers_only_verified_stale_anchor(self):
         view, anchor, changed = recovery.ensure_anchor(self.store, self.cfg, self.item, self.root, self.proof)
-        self.assertTrue(changed)
+        self.assertEqual(changed, 'anchor_recovered')
         self.assertEqual(view['full_id'], self.new_session)
         self.assertEqual(anchor['pid'], 222)
         self.assertEqual([v for v, _ in self.history], ['recover', 'start'])
         self.assertEqual(self.store.jobs['49']['status'], 'approved-project-screen')
+
+    def test_attachment_identity_is_rechecked_before_recovery_side_effects(self):
+        for changed in ({'digest': 'different'}, None):
+            recheck = mock.Mock(return_value=changed, side_effect=RuntimeError('revoked') if changed is None else None)
+            with self.assertRaises(RuntimeError):
+                recovery.ensure_anchor(self.store, self.cfg, self.item, self.root, self.proof,
+                                       recheck=recheck)
+            recheck.assert_called_once()
+            self.assertEqual(self.history, [])
 
     def test_ready_anchor_is_not_restarted(self):
         self.noop = True
@@ -129,13 +154,78 @@ class RecoveryTests(unittest.TestCase):
         self.assertFalse(changed)
         self.assertEqual(self.history, [])
 
-    def test_non_interrupted_status_cannot_trigger_recovery(self):
-        for state in ('attached', 'detached', 'not_registered', 'unconfirmed'):
+    def test_changed_managed_storage_approval_refuses_recovery(self):
+        item = {**self.item, '_workspace_binding': {'root': self.root, 'directories': {}}}
+        with self.assertRaisesRegex(RuntimeError, 'storage approval changed'):
+            recovery.ensure_anchor(self.store, self.cfg, item, self.root, self.proof)
+        self.assertEqual(self.history, [])
+
+    def test_unconfirmed_or_partially_recovered_slot_cannot_start(self):
+        for state in ('not_registered', 'unconfirmed'):
             with self.subTest(state=state):
                 self.status['state'] = state
                 with self.assertRaises(recovery.RecoveryRefused):
                     recovery.ensure_anchor(self.store, self.cfg, self.item, self.root, self.proof)
                 self.assertEqual(self.history, [])
+                self.register.assert_not_called()
+
+    def test_first_start_registers_once_and_next_admission_reuses_it(self):
+        self.empty_slot()
+        args = (self.store, self.cfg, self.item, self.root, self.proof)
+        self.assertEqual(recovery.ensure_anchor(*args), (self.view, self.anchor, 'anchor_prepared'))
+        self.assertEqual(recovery.ensure_anchor(*args), (self.view, self.anchor, None))
+        self.register.assert_called_once()
+        self.assertEqual([verb for verb, _ in self.history], ['start'])
+        self.assertEqual(self.store.jobs['49']['status'], 'approved-project-screen')
+
+    def test_managed_anchor_only_screen_is_adopted_without_start(self):
+        self.empty_slot()
+        self.status.update(state='detached', session_id=self.new_session)
+        outcome = recovery.ensure_anchor(self.store, self.cfg, self.item, self.root, self.proof)
+        self.assertEqual(outcome, (self.view, self.anchor, 'anchor_prepared'))
+        self.register.assert_called_once()
+        self.assertEqual(self.history, [])
+
+    def test_manual_codex_blocks_first_start_until_it_exits(self):
+        self.empty_slot()
+        project._no_external_codex.side_effect = project.ProjectBusy('project_busy: Codex already running')
+        args = (self.store, self.cfg, self.item, self.root, self.proof)
+        with self.assertRaisesRegex(project.ProjectBusy, 'Codex already running'):
+            recovery.ensure_anchor(*args)
+        self.assertEqual(self.history, [])
+        self.register.assert_not_called()
+        project._no_external_codex.side_effect = None
+        self.assertEqual(recovery.ensure_anchor(*args)[2], 'anchor_prepared')
+
+    def test_failed_adoption_retries_registration_without_another_start(self):
+        self.empty_slot()
+        self.register.side_effect = RuntimeError('adoption failed')
+        args = (self.store, self.cfg, self.item, self.root, self.proof)
+        with self.assertRaisesRegex(RuntimeError, 'adoption failed'):
+            recovery.ensure_anchor(*args)
+        self.assertEqual(self.store.jobs['49']['status'], 'approved-project-screen')
+        self.register.side_effect = self.register_anchor
+        self.assertEqual(recovery.ensure_anchor(*args)[2], 'anchor_prepared')
+        self.assertEqual([verb for verb, _ in self.history], ['start'])
+
+    def test_pending_and_storage_failure_do_not_start(self):
+        self.empty_slot()
+        self.store.jobs['49']['status'] = 'pending'
+        args = (self.store, self.cfg, self.item, self.root, self.proof)
+        with self.assertRaisesRegex(RuntimeError, 'approval changed'):
+            recovery.ensure_anchor(*args)
+        self.store.jobs['49']['status'] = 'approved-project-screen'
+        project.workspace_binding.side_effect = RuntimeError('managed .log link missing')
+        with self.assertRaisesRegex(RuntimeError, 'managed .log link missing'):
+            recovery.ensure_anchor(*args)
+        self.assertEqual(self.history, [])
+
+    def test_rust_reserved_name_collision_is_busy(self):
+        self.cli_patcher.stop()
+        conflict = subprocess.CompletedProcess([], 1, b'', b'ERROR: an existing GNU screen session uses the reserved name\n')
+        with mock.patch.object(recovery.subprocess, 'run', return_value=conflict):
+            with self.assertRaisesRegex(project.ProjectBusy, 'reserved name'):
+                recovery._cli(self.proof, 'k2-smb', 'start', '--anchor-only', '--approve-start')
 
     def test_existing_unknown_claim_blocks_repair(self):
         self.store.jobs['18'] = {**self.item, 'number': 18, 'status': 'unknown'}

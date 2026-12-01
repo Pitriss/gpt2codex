@@ -661,12 +661,14 @@ fixed event types, issue number, approved sandbox mode and backend only. A
 screen runner records a real `turn.started` only after the validated Codex event;
 exec records launch attempts without claiming observed live turn telemetry. No
 prompts, exception bodies, Codex output or GitHub config enter these files.
-Successful polls produce one record per existing watch iteration (minimum 30s),
+Successful polls produce one record per existing watch iteration (20 seconds
+by default and at minimum),
 not per remote response. One 1 MiB backup bounds retention. A separate file lock
 serializes the small metadata writes, not job execution. Monitor I/O failure
 cannot grant approval or change job execution. The GUI reads at most 256 KiB per
 tick, retains 2000 display blocks, tolerates partial records/rotation/truncation,
-and preserves the scroll position while reading history. It neither writes
+and provides **Follow log**, enabled by default. Disable it to preserve the
+scroll position while reading history. The monitor neither writes
 these files nor controls the worker.
 
 Two bars **below the log in Queue Worker** show remaining 300-minute and

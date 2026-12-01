@@ -77,6 +77,7 @@ class CanaryTests(unittest.TestCase):
         self.item = {'number': 27, 'id': 1010, 'title': 'Example', 'project': 'gpt2codex',
                      'digest': 'a' * 64, 'mode': 'read-only', 'task': 'Summarize project'}
         self.store.data['jobs']['27'] = {'status': 'running', 'number': 27,
+                                         'id': 1010, 'project': 'gpt2codex',
                                          'digest': 'a' * 64, 'backend': 'project-screen'}
 
     def test_unenabled_backend_rejected_and_status_exact(self):
@@ -181,10 +182,10 @@ class CanaryTests(unittest.TestCase):
                         return_value={'state': 'detached'}) as status, \
              mock.patch('gpt2codex_queue_recovery._cli') as recovery_cli, \
              mock.patch.object(project, 'anchor_ready',
-                               side_effect=project.ProjectScreenError('project_busy')):
+                               side_effect=project.ProjectBusy('project_busy')):
             with self.assertRaisesRegex(q.QueueError, 'project-screen waiting'):
                 q.execute_claimed(api, self.store, cfg, 27, 'project-screen')
-        status.assert_called_once()
+        status.assert_not_called()
         recovery_cli.assert_not_called()
         self.assertEqual(self.store.data['jobs']['27']['status'], 'approved-project-screen')
         api.comment.assert_not_called()
@@ -352,7 +353,7 @@ class CanaryTests(unittest.TestCase):
              mock.patch.object(project, '_anchor_pid', return_value=27801), \
              mock.patch.object(project, '_children', return_value=[27801, 27802]), \
              mock.patch.object(slots, 'generation', side_effect=self._anchor_gen):
-            with self.assertRaisesRegex(project.ProjectScreenError, 'process tree'):
+            with self.assertRaisesRegex(project.ProjectBusy, 'another process'):
                 project.prepare_anchor(self.store, 'gpt2codex', self.root)
         self.assertEqual(slots.read(record), original)
 

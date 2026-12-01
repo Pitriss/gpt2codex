@@ -9,12 +9,13 @@ use std::error::Error;
 use std::fmt;
 use std::fs::{self, DirBuilder, File, OpenOptions};
 use std::io::{Read, Write};
+use std::os::fd::AsRawFd;
 use std::os::unix::fs::{symlink, DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
 const FILE_LIMIT: u64 = 1024 * 1024;
-const IGNORE_LINES: [&str; 6] = ["/.tmp", "/.log", "/.ai/.project_codex.md", "/.ai/CODEX_RESULTS.md", "/CODEX_RESULTS.md", "/.bash_history"];
+const IGNORE_LINES: [&str; 7] = ["/.tmp", "/.log", "/.patches", "/.ai/.project_codex.md", "/.ai/CODEX_RESULTS.md", "/CODEX_RESULTS.md", "/.bash_history"];
 const SHARED_FILES: [(&str, &str); 4] = [
     ("CODEX_GLOBAL.md", include_str!("../.ai/templates/CODEX_GLOBAL.md")),
     ("BOOTSTRAP.md", include_str!("../.ai/templates/BOOTSTRAP.md")),
@@ -33,6 +34,9 @@ const POLICY_ADDENDUM_V1_LEGACY: &str = include_str!("../tests/fixtures/policy_a
 const POLICY_V2_START: &str = "<!-- gpt2codex-approved-policy-v2 -->";
 const POLICY_V2_END: &str = "<!-- /gpt2codex-approved-policy-v2 -->";
 const POLICY_APPROVAL_V2: &str = include_str!("../.ai/templates/POLICY_APPROVAL_V2.md");
+const POLICY_V3_START: &str = "<!-- gpt2codex-workspace-policy-v3 -->";
+const POLICY_V3_END: &str = "<!-- /gpt2codex-workspace-policy-v3 -->";
+const WORKSPACE_POLICY_V3: &str = include_str!("../.ai/templates/WORKSPACE_POLICY_V3.md");
 
 
 #[derive(Debug)]
@@ -76,6 +80,13 @@ pub struct Health {
     pub history_notices: Vec<&'static str>,
 }
 impl Health {
+    pub(crate) fn ready_for_session(&self) -> bool {
+        // Existing projects may keep running attachment-free sessions until an
+        // operator explicitly ensures the new patch storage.
+        self.checks.iter().all(|(label, state)|
+            matches!(*label, "patches_link" | "patches_git") || *state == "ok")
+    }
+
     pub fn ready(&self) -> bool { self.checks.iter().all(|(_, status)| *status == "ok") }
 }
 
@@ -255,9 +266,11 @@ fn check_tmp_base(temp_base: &Path) -> Result<()> {
     Ok(())
 }
 
+const LINK_KINDS: [&str; 3] = ["tmp", "log", "patches"];
+
 fn storage_kinds(temp_base: &Path) -> &'static [&'static str] {
-    if temp_base == Path::new("/tmp") { &["tmp", "log"] }
-    else { &["tmp", "log", "rel"] }
+    if temp_base == Path::new("/tmp") { &LINK_KINDS }
+    else { &["tmp", "log", "patches", "rel"] }
 }
 
 fn storage_directory_state(path: &Path, temp_base: &Path) -> Result<bool> {
@@ -287,7 +300,7 @@ fn create_storage_directory(path: &Path, temp_base: &Path) -> Result<()> {
 fn tmp_directory_state(temp_base: &Path, id: &str) -> Result<bool> {
     let base = temp_base.join(id);
     if !storage_directory_state(&base, temp_base)? { return Ok(false); }
-    for kind in storage_kinds(temp_base) {
+    for kind in storage_kinds(temp_base).iter().copied().filter(|kind| *kind != "patches") {
         if !storage_directory_state(&base.join(kind), temp_base)? { return Ok(false); }
     }
     Ok(true)
@@ -304,7 +317,7 @@ fn ensure_tmp_directory(temp_base: &Path, id: &str) -> Result<()> {
 }
 
 fn legacy_link(root: &Path, id: &str, temp_base: &Path, kind: &str) -> Result<bool> {
-    if temp_base == Path::new("/tmp") { return Ok(false); }
+    if temp_base == Path::new("/tmp") || kind == "patches" { return Ok(false); }
     let link = root.join(format!(".{kind}"));
     Ok(lstat(&link)?.is_some_and(|m| m.file_type().is_symlink())
         && fs::read_link(&link).map_err(|e| io_error("cannot read workspace link", e))?
@@ -434,9 +447,9 @@ fn git_local(root: &Path, key: &str) -> Result<Option<String>> {
 }
 
 fn preflight_git_reserved(root: &Path) -> Result<()> {
-    let tracked = git_call(root, &["ls-files", "--", ".tmp", ".log"])?;
+    let tracked = git_call(root, &["ls-files", "--", ".tmp", ".log", ".patches"])?;
     if !tracked.status.success() || !tracked.stdout.is_empty() {
-        return Err(error("reserved .tmp or .log is tracked by Git (or Git check failed)"));
+        return Err(error("reserved .tmp, .log or .patches is tracked by Git (or Git check failed)"));
     }
     // .bash_history is user-managed: tracked history is reported, not blocked.
     Ok(())
@@ -676,8 +689,7 @@ fn preflight_ensure(root: &Path, rules: &Path, id: &str, temp_base: &Path, git_n
     check_tmp_base(temp_base)?;
     // Detect all common conflicts before changing any file.
     preflight_shared(root, rules)?;
-    preflight_link(root, id, temp_base, "tmp")?;
-    preflight_link(root, id, temp_base, "log")?;
+    for kind in LINK_KINDS { preflight_link(root, id, temp_base, kind)?; }
     if lstat(&temp_base.join(id))?.is_some() {
         storage_directory_state(&temp_base.join(id), temp_base)?;
         for kind in storage_kinds(temp_base) {
@@ -700,8 +712,7 @@ fn do_ensure(root: &Path, rules: &Path, id: &str, temp_base: &Path, git_name: Op
     if standard { ensure_excludes(root)?; }
     ensure_history(root)?;
     migrate_legacy_data(root, id, temp_base)?;
-    ensure_link(root, id, temp_base, "tmp")?;
-    ensure_link(root, id, temp_base, "log")?;
+    for kind in LINK_KINDS { ensure_link(root, id, temp_base, kind)?; }
     if let (Some(name), Some(email)) = (git_name, git_email) { ensure_git_identity(root, name, email)?; }
     Ok(())
 }
@@ -722,8 +733,7 @@ fn bootstrap_with_tmp(req: &BootstrapRequest, temp_base: &Path) -> Result<()> {
     let global = config_text(req, &dir)?;
     let project = project_text(req)?;
     preflight_shared(&root, &dir.join(".ai"))?;
-    preflight_link(&root, &req.id, temp_base, "tmp")?;
-    preflight_link(&root, &req.id, temp_base, "log")?;
+    for kind in LINK_KINDS { preflight_link(&root, &req.id, temp_base, kind)?; }
     missing_excludes(&root)?;
     preflight_git(&root, &req.git_name, &req.git_email)?;
     if lstat(&temp_base.join(&req.id))?.is_some() {
@@ -843,6 +853,11 @@ fn upgrade_with_tmp(config: &Path, id: &str, dry_run: bool, temp: &Path) -> Resu
             if !missing_excludes(&project.root)?.is_empty() {
                 return Err(error("prepare managed Git excludes before upgrade"));
             }
+            if !expected_link_status(&project.root, id, temp, "patches")?
+                || !storage_directory_state(&temp.join(id), temp)?
+                || !storage_directory_state(&temp.join(id).join("patches"), temp)? {
+                return Err(error("managed patch storage missing; run workspace ensure before upgrade"));
+            }
             Ok(())
         };
         check().map_err(|e| crate::screen::err(e.to_string()))
@@ -879,13 +894,21 @@ fn policy_block_present(
     Ok(true)
 }
 
-/// Explicit local-only, append-only policy sync. Both recognized versioned
+/// Explicit local-only, append-only policy sync. All recognized versioned
 /// blocks are validated. User-authored text outside them is never rewritten.
 /// Existing, exactly-known v1 blocks are preserved; v2 adds the approved rules.
 /// Returns false only when all current managed blocks are present and valid.
 pub fn sync_policy(config_path: &Path) -> Result<bool> {
     let registry = ProjectRegistry::load(config_path).map_err(|e| error(e.to_string()))?;
     if !check_directory(&registry.rules_dir, false)? { return Err(error("shared rules directory missing")); }
+    // Serialise explicit syncs from different registered projects that use
+    // the same rules directory. Re-read the blocks after taking the lock.
+    let directory = OpenOptions::new().read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(&registry.rules_dir).map_err(|e| io_error("cannot open shared rules directory", e))?;
+    if unsafe { libc::flock(directory.as_raw_fd(), libc::LOCK_EX) } != 0 {
+        return Err(io_error("cannot lock shared rules directory", std::io::Error::last_os_error()));
+    }
     let path = registry.rules_dir.join("CODEX_GLOBAL.md");
     let old = read_bounded(&path)?;
     if !old.starts_with("# Common Codex guidance for bridge-managed projects") {
@@ -895,9 +918,11 @@ pub fn sync_policy(config_path: &Path) -> Result<bool> {
         &old, POLICY_START, POLICY_END, POLICY_ADDENDUM, Some(POLICY_ADDENDUM_V1_LEGACY),
     )?;
     let has_v2 = policy_block_present(&old, POLICY_V2_START, POLICY_V2_END, POLICY_APPROVAL_V2, None)?;
+    let has_v3 = policy_block_present(&old, POLICY_V3_START, POLICY_V3_END, WORKSPACE_POLICY_V3, None)?;
     let mut additions = Vec::new();
     if !has_v1 { additions.push(POLICY_ADDENDUM.trim()); }
     if !has_v2 { additions.push(POLICY_APPROVAL_V2.trim()); }
+    if !has_v3 { additions.push(WORKSPACE_POLICY_V3.trim()); }
     if additions.is_empty() { return Ok(false); }
 
     let separator = if old.ends_with('\n') { "\n" } else { "\n\n" };
@@ -923,6 +948,60 @@ pub fn sync_policy(config_path: &Path) -> Result<bool> {
     Ok(true)
 }
 
+/// Read-only validation of the two directories needed by Queue write tasks.
+pub fn queue_storage(config_path: &Path, id: &str) -> Result<(PathBuf, serde_json::Value)> {
+    let base = crate::registry::configured_temp_base(config_path).map_err(|e| error(e.to_string()))?;
+    let registry = ProjectRegistry::load_for(config_path, id).map_err(|e| error(e.to_string()))?;
+    let project = registry.project(id).map_err(|e| error(e.to_string()))?;
+    check_tmp_base(&base)?;
+    let parent = base.join(id);
+    if !storage_directory_state(&parent, &base)? {
+        return Err(error("managed project storage directory missing"));
+    }
+    let canonical_base = base.canonicalize().map_err(|e| io_error("cannot resolve temporary base", e))?;
+    let mut directories = serde_json::Map::new();
+    for kind in ["tmp", "log"] {
+        let target = parent.join(kind);
+        if !expected_link_status(&project.root, id, &base, kind)? {
+            return Err(error(format!("managed .{kind} link missing")));
+        }
+        if !storage_directory_state(&target, &base)? {
+            return Err(error(format!("managed .{kind} directory missing")));
+        }
+        let path = target.canonicalize().map_err(|e| io_error("cannot resolve managed directory", e))?;
+        let metadata = fs::symlink_metadata(&target).map_err(|e| io_error("cannot stat managed directory", e))?;
+        if !metadata.is_dir() || path != canonical_base.join(id).join(kind)
+            || project.root.starts_with(&path) {
+            return Err(error(format!("managed .{kind} directory conflicts with registered paths")));
+        }
+        directories.insert(kind.to_owned(), serde_json::json!([path, metadata.dev(), metadata.ino()]));
+    }
+    Ok((project.root.clone(), serde_json::Value::Object(directories)))
+}
+
+/// Read-only binding used by the Queue worker before downloading attachments.
+pub fn patch_storage(config_path: &Path, id: &str) -> Result<(PathBuf, PathBuf)> {
+    let base = crate::registry::configured_temp_base(config_path).map_err(|e| error(e.to_string()))?;
+    let registry = ProjectRegistry::load_for(config_path, id).map_err(|e| error(e.to_string()))?;
+    let project = registry.project(id).map_err(|e| error(e.to_string()))?;
+    check_tmp_base(&base)?;
+    let parent = base.join(id);
+    let target = parent.join("patches");
+    if project.project_type == ProjectType::Standard {
+        validate_git_checkout(&project.root)?;
+        preflight_git_reserved(&project.root)?;
+        if missing_excludes(&project.root)?.contains(&"/.patches") {
+            return Err(error("local patch exclude missing; run workspace ensure"));
+        }
+    }
+    if !expected_link_status(&project.root, id, &base, "patches")?
+        || !storage_directory_state(&parent, &base)?
+        || !storage_directory_state(&target, &base)? {
+        return Err(error("managed patch storage missing; run workspace ensure"));
+    }
+    Ok((project.root.clone(), target))
+}
+
 pub fn health(config_path: &Path, project_id: &str) -> Result<Health> {
     let base = crate::registry::configured_temp_base(config_path).map_err(|e| error(e.to_string()))?;
     health_with_tmp(config_path, project_id, &base)
@@ -943,12 +1022,21 @@ fn health_with_tmp(config_path: &Path, id: &str, temp_base: &Path) -> Result<Hea
             || safe_regular(&project.root.join("PROJECT_CONTEXT.md")).unwrap_or(false));
     checks.push(("project_ai", if context_ok { "ok" } else { "missing_or_unsafe" }));
     checks.push(("temp_directories", if tmp_directory_state(temp_base, id).unwrap_or(false) { "ok" } else { "missing_or_unsafe" }));
-    for kind in ["tmp", "log"] {
-        checks.push((if kind == "tmp" { "tmp_link" } else { "log_link" },
+    for (kind, label) in [("tmp", "tmp_link"), ("log", "log_link")] {
+        checks.push((label,
             if expected_link_status(&project.root, id, temp_base, kind).unwrap_or(false) { "ok" } else { "missing_or_conflict" }));
     }
+    let patches_ok = expected_link_status(&project.root, id, temp_base, "patches").unwrap_or(false)
+        && storage_directory_state(&temp_base.join(id), temp_base).unwrap_or(false)
+        && storage_directory_state(&temp_base.join(id).join("patches"), temp_base).unwrap_or(false);
+    checks.push(("patches_link", if patches_ok { "ok" } else { "missing_or_conflict" }));
     if project.project_type == ProjectType::Standard {
-    checks.push(("git_exclude", if missing_excludes(&project.root).is_ok_and(|entries| entries.is_empty()) { "ok" } else { "missing_or_unsafe" }));
+    let excludes = missing_excludes(&project.root);
+    let git_ok = excludes.as_ref().is_ok_and(|entries| entries.iter().all(|entry| *entry == "/.patches"));
+    checks.push(("git_exclude", if git_ok { "ok" } else { "missing_or_unsafe" }));
+    let patches_git = excludes.as_ref().is_ok_and(|entries| !entries.contains(&"/.patches"))
+        && preflight_git_reserved(&project.root).is_ok();
+    checks.push(("patches_git", if patches_git { "ok" } else { "tracked_missing_or_unsafe" }));
     if project.manage_git_identity {
         if let (Some(name), Some(email)) = (registry.git_user_name.as_deref(), registry.git_user_email.as_deref()) {
             let valid = git_local(&project.root, "user.name")?.as_deref() == Some(name)
@@ -1017,8 +1105,10 @@ mod tests {
         assert!(adopt_with_tmp(&req, &f.tmp, true).is_ok());
         assert!(!root.join(".ai").exists());
         assert!(!root.join(".tmp").exists());
+        assert!(!root.join(".patches").exists());
         assert!(!cfg.join("projects/plain.toml").exists());
         adopt_with_tmp(&req, &f.tmp, false).unwrap();
+        assert_eq!(fs::read_link(root.join(".patches")).unwrap(), f.tmp.join("plain/patches"));
         ensure_with_tmp(&f.request.config_path, "plain", &f.tmp).unwrap();
         assert!(health_with_tmp(&f.request.config_path, "plain", &f.tmp).unwrap().ready());
         fs::remove_dir_all(f.tmp.join("plain")).unwrap();
@@ -1075,6 +1165,7 @@ mod tests {
 
     #[test]
     fn bootstrap_self_repo_creates_expected_paths_and_git_identity() {
+        assert_eq!(storage_kinds(Path::new("/tmp")), ["tmp", "log", "patches"]);
         let f = Fixture::new();
         bootstrap_with_tmp(&f.request, &f.tmp).unwrap();
         let repo = f.repo();
@@ -1082,7 +1173,7 @@ mod tests {
         assert_eq!(fs::read_link(repo.join(".log")).unwrap(), f.tmp.join("gpt2codex/log"));
         let storage = f.tmp.join("gpt2codex");
         assert!(fs::symlink_metadata(&storage).unwrap().is_dir());
-        for kind in ["tmp", "log", "rel"] {
+        for kind in ["tmp", "log", "patches", "rel"] {
             assert!(fs::symlink_metadata(storage.join(kind)).unwrap().is_dir());
         }
         assert!(f.request.project_dir.join(".ai/CODEX_GLOBAL.md").is_file());
@@ -1109,6 +1200,82 @@ mod tests {
         assert!(!health_with_tmp(&f.request.config_path, "gpt2codex", &f.tmp).unwrap().ready());
         ensure_with_tmp(&f.request.config_path, "gpt2codex", &f.tmp).unwrap();
         assert!(health_with_tmp(&f.request.config_path, "gpt2codex", &f.tmp).unwrap().ready());
+    }
+
+    #[test]
+    fn queue_storage_validates_only_registered_tmp_and_log() {
+        let f = Fixture::new();
+        bootstrap_with_tmp(&f.request, &f.tmp).unwrap();
+        let config = &f.request.config_path;
+        let mut toml = fs::read_to_string(config).unwrap().parse::<toml_edit::DocumentMut>().unwrap();
+        toml["workspace"]["temp_base"] = toml_edit::value(f.tmp.to_str().unwrap());
+        fs::write(config, toml.to_string()).unwrap();
+        fs::remove_file(f.repo().join(".patches")).unwrap();
+        fs::remove_dir(f.tmp.join("gpt2codex/patches")).unwrap();
+        let (root, directories) = queue_storage(config, "gpt2codex").unwrap();
+        assert_eq!(root, f.repo().canonicalize().unwrap());
+        assert_eq!(directories.as_object().unwrap().len(), 2);
+        for kind in ["tmp", "log"] {
+            let target = f.tmp.join("gpt2codex").join(kind).canonicalize().unwrap();
+            let info = fs::metadata(&target).unwrap();
+            assert_eq!(directories[kind], serde_json::json!([target, info.dev(), info.ino()]));
+        }
+        let link = f.repo().join(".tmp");
+        fs::remove_file(&link).unwrap();
+        assert!(queue_storage(config, "gpt2codex").unwrap_err().to_string().contains(".tmp link missing"));
+        symlink(f.tmp.join("gpt2codex/log"), &link).unwrap();
+        assert!(queue_storage(config, "gpt2codex").unwrap_err().to_string().contains("wrong destination"));
+    }
+
+    #[test]
+    fn patches_are_explicitly_ensured_and_preserve_existing_storage() {
+        let f = Fixture::new();
+        bootstrap_with_tmp(&f.request, &f.tmp).unwrap();
+        let config = &f.request.config_path;
+        let mut toml = fs::read_to_string(config).unwrap().parse::<toml_edit::DocumentMut>().unwrap();
+        toml["workspace"]["temp_base"] = toml_edit::value(f.tmp.to_str().unwrap());
+        fs::write(config, toml.to_string()).unwrap();
+        let link = f.repo().join(".patches");
+        let target = f.tmp.join("gpt2codex/patches");
+        fs::write(target.join("keep.patch"), "bytes").unwrap();
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o750)).unwrap();
+        fs::remove_file(&link).unwrap();
+        let exclude = git_exclude_path(&f.repo()).unwrap();
+        let existing = fs::read_to_string(&exclude).unwrap();
+        fs::write(&exclude, existing.replace("/.patches\n", "")).unwrap();
+        let old = health(config, "gpt2codex").unwrap();
+        assert!(!old.ready());
+        assert!(old.ready_for_session());
+        assert!(old.checks.contains(&("patches_link", "missing_or_conflict")));
+        assert!(patch_storage(config, "gpt2codex").is_err());
+        assert!(!link.exists());
+        ensure(config, "gpt2codex").unwrap();
+        ensure(config, "gpt2codex").unwrap();
+        assert!(health(config, "gpt2codex").unwrap().ready());
+        assert_eq!(patch_storage(config, "gpt2codex").unwrap(), (f.repo().canonicalize().unwrap(), target.clone()));
+        assert_eq!(fs::read_link(&link).unwrap(), target);
+        assert_eq!(fs::read_to_string(target.join("keep.patch")).unwrap(), "bytes");
+        assert_eq!(fs::metadata(&target).unwrap().mode() & 0o777, 0o750);
+        assert_eq!(fs::read_to_string(exclude).unwrap().lines().filter(|v| *v == "/.patches").count(), 1);
+    }
+
+    #[test]
+    fn patches_conflicts_and_tracked_paths_are_preserved() {
+        let f = Fixture::new();
+        let repo = f.repo();
+        let path = repo.join(".patches");
+        fs::create_dir(&path).unwrap();
+        fs::write(path.join("keep.patch"), "operator").unwrap();
+        assert!(bootstrap_with_tmp(&f.request, &f.tmp).is_err());
+        assert_eq!(fs::read_to_string(path.join("keep.patch")).unwrap(), "operator");
+        assert!(git_call(&repo, &["add", ".patches"]).unwrap().status.success());
+        assert!(preflight_git_reserved(&repo).is_err());
+        fs::remove_dir_all(&path).unwrap();
+        let old = Path::new("/tmp/gpt2codex/patches");
+        symlink(old, &path).unwrap();
+        assert!(preflight_link(&repo, "gpt2codex", &f.tmp, "patches").is_err());
+        assert_eq!(fs::read_link(path).unwrap(), old);
+        assert!(!f.request.config_path.exists());
     }
 
     #[test]
@@ -1190,6 +1357,7 @@ mod tests {
         let preview = adopt_with_tmp(&request, &f.tmp, true).unwrap();
         assert!(preview.had_agents && preview.had_context && !preview.already_registered);
         assert!(!repo.join(".tmp").exists());
+        assert!(!repo.join(".patches").exists());
         assert!(!f.request.config_path.parent().unwrap().join("projects/k2-smb.toml").exists());
         assert!(!f.tmp.join("k2-smb").exists());
         let created = adopt_with_tmp(&request, &f.tmp, false).unwrap();
@@ -1337,13 +1505,14 @@ mod tests {
         bootstrap_with_tmp(&f.request, &f.tmp).unwrap();
         let global = f.request.project_dir.join(".ai/CODEX_GLOBAL.md");
         let installed = read_bounded(&global).unwrap();
-        // Fresh installations include both versioned managed blocks.
+        // Fresh installations include all versioned managed blocks.
         assert!(installed.contains(POLICY_V2_START));
+        assert!(installed.contains(WORKSPACE_POLICY_V3.trim()));
         assert!(installed.contains("Před zahájením dosud neschválených změn"));
         assert!(!sync_policy(&f.request.config_path).unwrap());
         assert_eq!(read_bounded(&global).unwrap(), installed);
 
-        // Old installations with neither managed block receive both once.
+        // Old installations with no managed block receive all three once.
         let old = installed.split(POLICY_START).next().unwrap().trim_end().to_owned() + "\n";
         fs::write(&global, &old).unwrap();
         assert!(sync_policy(&f.request.config_path).unwrap());
@@ -1353,16 +1522,42 @@ mod tests {
         assert!(merged.contains("Preserve established workflows"));
         assert_eq!(merged.matches(POLICY_START).count(), 1);
         assert_eq!(merged.matches(POLICY_V2_START).count(), 1);
+        assert_eq!(merged.matches(POLICY_V3_START).count(), 1);
         assert!(!sync_policy(&f.request.config_path).unwrap());
         assert_eq!(read_bounded(&global).unwrap(), merged);
 
-        // A local edit inside either managed block must stop the sync.
+        // A local edit inside any managed block must stop the sync.
         let altered = merged.replace("Communicate with the user in Czech", "Communicate with the user in English");
         assert_ne!(altered, merged);
         fs::write(&global, altered).unwrap();
         assert!(sync_policy(&f.request.config_path).is_err());
         fs::write(&global, merged.replace("Neobvykle široká oprávnění", "Změněná oprávnění")).unwrap();
         assert!(sync_policy(&f.request.config_path).is_err());
+        let altered = merged.replace("Never automatically delete patches.", "Edited locally.");
+        fs::write(&global, &altered).unwrap();
+        assert!(sync_policy(&f.request.config_path).is_err());
+        assert_eq!(read_bounded(&global).unwrap(), altered);
+    }
+
+    #[test]
+    fn policy_v3_sync_preserves_installed_v1_v2_and_previous_workspace_examples() {
+        let f = Fixture::new();
+        bootstrap_with_tmp(&f.request, &f.tmp).unwrap();
+        let global = f.request.project_dir.join(".ai/CODEX_GLOBAL.md");
+        let installed = read_bounded(&global).unwrap();
+        let prior = installed.split(POLICY_V3_START).next().unwrap().trim_end().to_owned()
+            + "\n\nEarlier workspace example and operator notes.\n";
+        fs::write(&global, &prior).unwrap();
+        ensure_with_tmp(&f.request.config_path, "gpt2codex", &f.tmp).unwrap();
+        assert_eq!(read_bounded(&global).unwrap(), prior);
+        std::thread::scope(|scope| {
+            let first = scope.spawn(|| sync_policy(&f.request.config_path).unwrap());
+            let second = sync_policy(&f.request.config_path).unwrap();
+            assert_ne!(first.join().unwrap(), second);
+        });
+        let updated = read_bounded(&global).unwrap();
+        assert_eq!(updated, format!("{prior}\n{}", WORKSPACE_POLICY_V3));
+        assert!(!sync_policy(&f.request.config_path).unwrap());
     }
 
     #[test]
@@ -1404,7 +1599,7 @@ mod tests {
         bootstrap_with_tmp(&f.request, &f.tmp).unwrap();
         let global = f.request.project_dir.join(".ai/CODEX_GLOBAL.md");
         let installed = read_bounded(&global).unwrap();
-        for marker in [POLICY_END, POLICY_V2_END] {
+        for marker in [POLICY_END, POLICY_V2_END, POLICY_V3_END] {
             let altered = installed.replace(marker, "");
             fs::write(&global, &altered).unwrap();
             assert!(sync_policy(&f.request.config_path).is_err());

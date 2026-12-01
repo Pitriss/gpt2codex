@@ -1,22 +1,5 @@
 # Common Codex guidance for bridge-managed projects
 
-## First mandatory rule: workspace initialization
-
-Before Codex starts any managed task, the **bridge** must validate and, in an
-explicitly authorized bootstrap/setup step, prepare the project workspace:
-
-- `<project root>/.tmp` -> `/tmp/<project_id>/tmp`
-- `<project root>/.log` -> `/tmp/<project_id>/log`
-
-The bridge creates any missing directories/symlinks and validates existing ones.
-Codex must check the bridge-reported readiness, and request bridge initialization
-if the workspace is not ready. Codex must **not** create, rewrite or repair these
-symlinks itself. If validation fails, do not continue the task.
-
-Use `.tmp/` for disposable intermediate files and `.log/` for task/test logs.
-These are volatile locations; never store credentials, durable audit trails or
-persistent data there.
-
 ## General conduct
 
 - Follow the bridge-supplied allowed project and approved task scope.
@@ -64,3 +47,22 @@ persistent data there.
 
 Později schválená pravidla v tomto bloku mají v případě výslovného rozporu přednost před staršími obecnými formulacemi. Nemění skutečné bezpečnostní předpoklady operací ani povolený rozsah přístupu bridge.
 <!-- /gpt2codex-approved-policy-v2 -->
+
+<!-- gpt2codex-workspace-policy-v3 -->
+## Managed workspace infrastructure
+
+This block takes precedence over earlier workspace examples and readiness
+instructions. Only the bridge manages infrastructure and validates storage.
+Codex uses the existing project-relative paths `.tmp/` for temporary files,
+`.log/` for logs and `.patches/` only for tasks that use Issue attachments.
+Use these paths directly. If a needed path is missing or unusable, or an
+operation on it fails, stop the task immediately and report the specific error.
+Do not inspect targets or perform additional preflight checks. Do not create,
+replace, repair or redirect the infrastructure, impose a location or mode,
+or request or initiate bootstrap or ensure. Work files and subdirectories may
+be created inside existing infrastructure within the approved task scope.
+Never automatically delete patches.
+
+The bridge uses its configured storage base, with `/tmp` as the default
+fallback. Keep credentials and durable audit records out of disposable storage.
+<!-- /gpt2codex-workspace-policy-v3 -->

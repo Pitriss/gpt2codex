@@ -390,6 +390,166 @@ else: sys.exit(88)
         QTRY_VERIFY(QFileInfo::exists(base + "/approved"));
         QCOMPARE(backend.starts, 0); // Local GUI approval never launches/attaches Codex.
     }
+    void queueProjectPermissionsEditor() {
+        QTemporaryDir fixture(fixtureTemplate()); QVERIFY(fixture.isValid());
+        const auto helper = fixture.filePath("queue.py");
+        const auto cli = fixture.filePath("gpt2codex-github-queue.py");
+        auto write = [](const QString &path, const QByteArray &data) {
+            QFile file(path);
+            return file.open(QIODevice::WriteOnly | QIODevice::Truncate) && file.write(data) == data.size();
+        };
+        QVERIFY(write(helper, "print('[]')\n"));
+        QVERIFY(write(cli, R"PY(import json, pathlib, sys
+here = pathlib.Path(__file__).parent
+args = sys.argv[1:]
+if args == ['gui-list']:
+    print('[]')
+elif args == ['project-permissions']:
+    print('["alpha", "beta"]')
+elif args[:2] == ['project-rules', 'alpha']:
+    path = here / 'rules'
+    rows = json.loads(path.read_text()) if path.exists() else []
+    revision = ('c' if path.exists() else 'd') * 64
+    if len(args) > 2:
+        assert args[2:] == ['--save', '--revision', revision]
+        rows = json.load(sys.stdin)
+        path.write_text(json.dumps(rows))
+        revision = 'c' * 64
+    print(json.dumps(dict(rules=rows, revision=revision, status='')))
+else:
+    assert args[0] == 'project-permissions' and args[1] in ('alpha', 'beta')
+    path = here / args[1]
+    policy = json.loads(path.read_text()) if path.exists() else dict(
+        preapproval=False, patch=args[1] == 'beta', sandbox=dict(
+            mode='workspace-write', network=False, read_dirs=[], write_dirs=[], deny_paths=[]))
+    revision = ('b' if (here/'changed').exists() else 'a') * 64
+    if len(args) > 2:
+        assert args[2:4] == ['--save', '--revision']
+        attempted = json.load(sys.stdin)
+        if args[4] != revision:
+            print('{"error":"revision_conflict"}')
+            sys.exit(2)
+        policy = attempted
+        path.write_text(json.dumps(policy))
+        (here/'changed').touch()
+        revision = 'b' * 64
+    print(json.dumps(dict(policy, revision=revision)))
+)PY"));
+        Options options;
+        options.queueHelper = helper;
+        BackendRegistry backend;
+        QueuePage page(options, backend);
+        page.show();
+        auto *open = page.findChild<QPushButton *>("queueProjectPermissions"); QVERIFY(open);
+        open->click();
+        auto *dialog = page.findChild<QDialog *>("queuePermissionsDialog"); QVERIFY(dialog);
+        auto *project = dialog->findChild<QComboBox *>("permissionsProject"); QVERIFY(project);
+        auto *preapproval = dialog->findChild<QCheckBox *>("permissionsPreapproval"); QVERIFY(preapproval);
+        auto *patch = dialog->findChild<QCheckBox *>("permissionsPatch"); QVERIFY(patch);
+        auto *mode = dialog->findChild<QComboBox *>("permissionsMode"); QVERIFY(mode);
+        auto *network = dialog->findChild<QCheckBox *>("permissionsNetwork"); QVERIFY(network);
+        auto *readDirs = dialog->findChild<QPlainTextEdit *>("read_dirs"); QVERIFY(readDirs);
+        auto *writeDirs = dialog->findChild<QPlainTextEdit *>("write_dirs"); QVERIFY(writeDirs);
+        auto *denyPaths = dialog->findChild<QPlainTextEdit *>("deny_paths"); QVERIFY(denyPaths);
+        auto *save = dialog->findChild<QPushButton *>("permissionsSave"); QVERIFY(save);
+        auto *reload = dialog->findChild<QPushButton *>("permissionsReload"); QVERIFY(reload);
+        auto *status = dialog->findChild<QLabel *>("permissionsStatus"); QVERIFY(status);
+        QTRY_VERIFY(preapproval->isEnabled());
+        QCOMPARE(project->currentText(), QStringLiteral("alpha"));
+        QVERIFY(!preapproval->isChecked() && !patch->isChecked() && !network->isChecked());
+        QVERIFY(!mode->isEnabled() && !writeDirs->isEnabled() && !save->isEnabled());
+        QCOMPARE(mode->currentData().toString(), QStringLiteral("workspace-write"));
+        project->setCurrentText("beta");
+        QTRY_VERIFY(patch->isEnabled() && patch->isChecked());
+        QVERIFY(!preapproval->isChecked() && !mode->isEnabled());
+        project->setCurrentText("alpha");
+        QTRY_VERIFY(patch->isEnabled() && !patch->isChecked());
+        preapproval->click();
+        QVERIFY(mode->isEnabled() && writeDirs->isEnabled() && save->isEnabled());
+        QVERIFY(!patch->isChecked());
+        network->click();
+        readDirs->setPlainText("/fixture/read");
+        writeDirs->setPlainText("/fixture/write");
+        denyPaths->setPlainText("/fixture/deny");
+        mode->setCurrentIndex(mode->findData("read-only"));
+        QVERIFY(!writeDirs->isEnabled() && readDirs->isEnabled() && denyPaths->isEnabled());
+        mode->setCurrentIndex(mode->findData("workspace-write"));
+        QCOMPARE(writeDirs->toPlainText(), QStringLiteral("/fixture/write"));
+        save->click();
+        QTRY_VERIFY(status->text().contains(QStringLiteral("uloženo")));
+        QVERIFY(!save->isEnabled());
+        QFile saved(fixture.filePath("alpha")); QVERIFY(saved.open(QIODevice::ReadOnly));
+        const auto policy = QJsonDocument::fromJson(saved.readAll()).object();
+        QVERIFY(policy.value("preapproval").toBool() && !policy.value("patch").toBool());
+        const auto sandbox = policy.value("sandbox").toObject();
+        QVERIFY(sandbox.value("network").toBool());
+        QCOMPARE(sandbox.value("read_dirs").toArray().at(0).toString(), QStringLiteral("/fixture/read"));
+        QCOMPARE(sandbox.value("write_dirs").toArray().at(0).toString(), QStringLiteral("/fixture/write"));
+        QCOMPARE(sandbox.value("deny_paths").toArray().at(0).toString(), QStringLiteral("/fixture/deny"));
+
+        QVERIFY(QFile::remove(fixture.filePath("changed")));
+        patch->click();
+        QVERIFY(preapproval->isChecked() && save->isEnabled());
+        save->click();
+        QTRY_VERIFY(status->text().contains(QStringLiteral("mezitím změnilo")));
+        QVERIFY(patch->isChecked() && reload->isEnabled() && !save->isEnabled());
+        QTimer::singleShot(0, dialog, [] {
+            auto *confirm = qobject_cast<QMessageBox *>(QApplication::activeModalWidget());
+            if (confirm) { confirm->button(QMessageBox::Discard)->click(); }
+        });
+        reload->click();
+        QTRY_VERIFY(patch->isEnabled() && !patch->isChecked());
+        QVERIFY(preapproval->isChecked() && !save->isEnabled());
+
+        auto *openRules = dialog->findChild<QPushButton *>("permissionsRules"); QVERIFY(openRules);
+        openRules->click();
+        auto *editor = dialog->findChild<QDialog *>("queueRulesDialog"); QVERIFY(editor);
+        auto *table = editor->findChild<QTableWidget *>("rulesTable"); QVERIFY(table);
+        auto *add = editor->findChild<QPushButton *>("rulesAdd"); QVERIFY(add);
+        auto *saveRules = editor->findChild<QPushButton *>("rulesSave"); QVERIFY(saveRules);
+        auto *rulesStatus = editor->findChild<QLabel *>("rulesStatus"); QVERIFY(rulesStatus);
+        QTRY_VERIFY(add->isEnabled());
+        QCOMPARE(table->rowCount(), 0);
+        QVERIFY(!saveRules->isEnabled());
+        QVERIFY(!QFileInfo::exists(fixture.filePath("rules")));
+        add->click();
+        auto *prefix = qobject_cast<QLineEdit *>(table->cellWidget(0, 0)); QVERIFY(prefix);
+        auto *decision = qobject_cast<QComboBox *>(table->cellWidget(0, 1)); QVERIFY(decision);
+        QCOMPARE(decision->currentData().toString(), QStringLiteral("default"));
+        decision->setCurrentIndex(decision->findData("forbidden"));
+        prefix->setText("raw starlark");
+        saveRules->click();
+        QVERIFY(rulesStatus->text().contains(QStringLiteral("JSON")));
+        QVERIFY(!QFileInfo::exists(fixture.filePath("rules")));
+        prefix->setText(QStringLiteral("[\"git\",\"push\"]"));
+        auto answer = [editor](QMessageBox::StandardButton button) {
+            QTimer::singleShot(0, editor, [button] {
+                auto *confirm = qobject_cast<QMessageBox *>(QApplication::activeModalWidget());
+                if (confirm) { confirm->button(button)->click(); }
+            });
+        };
+        answer(QMessageBox::Cancel);
+        saveRules->click();
+        QVERIFY(!QFileInfo::exists(fixture.filePath("rules")));
+        answer(QMessageBox::Yes);
+        saveRules->click();
+        QTRY_VERIFY(rulesStatus->text().contains(QStringLiteral("uložena")));
+        QFile ruleFile(fixture.filePath("rules"));
+        QVERIFY(ruleFile.open(QIODevice::ReadOnly));
+        const auto rule = QJsonDocument::fromJson(ruleFile.readAll()).array().at(0).toObject();
+        QCOMPARE(rule.value("decision").toString(), QStringLiteral("forbidden"));
+        QCOMPARE(rule.value("prefix").toArray().at(1).toString(), QStringLiteral("push"));
+        ruleFile.close();
+        decision = qobject_cast<QComboBox *>(table->cellWidget(0, 1)); QVERIFY(decision);
+        decision->setCurrentIndex(decision->findData("default"));
+        answer(QMessageBox::Yes);
+        saveRules->click();
+        QTRY_COMPARE(table->rowCount(), 0);
+        QVERIFY(!saveRules->isEnabled());
+        QVERIFY(saved.seek(0));
+        QCOMPARE(QJsonDocument::fromJson(saved.readAll()).object(), policy);
+    }
+
     void queueDefaultsAndOverrides() {
         Options options; QString error;
         QVERIFY2(parseOptions({"gui"}, options, error), qPrintable(error));
@@ -425,6 +585,48 @@ else: sys.exit(88)
         Options duplicate;
         QVERIFY(!parseOptions({"gui", "--bridge-cli", options.bridgeCli, "--queue-only", "--queue-only"}, duplicate, error));
     }
+    void queuePatchDetailsBlockUnverifiedApproval() {
+        QTemporaryDir fixture(fixtureTemplate()); QVERIFY(fixture.isValid());
+        const auto helper = fixture.filePath("queue.py");
+        const auto cli = fixture.filePath("gpt2codex-github-queue.py");
+        QFile screenList(helper);
+        QVERIFY(screenList.open(QIODevice::WriteOnly));
+        QVERIFY(screenList.write("print('[]')\n") > 0);
+        screenList.close();
+        QFile queue(cli);
+        QVERIFY(queue.open(QIODevice::WriteOnly));
+        QVERIFY(queue.write(R"PY(import json, sys
+row = dict(number=35, project='txt-proc', status='pending', mode='workspace-write',
+           digest='a'*64, title='Patch test')
+if sys.argv[-1] == 'gui-list':
+    print(json.dumps([row]))
+elif sys.argv[-2:] == ['gui-detail', '35']:
+    print(json.dumps(dict(row, remote_state='open', task='Review',
+                         patch_block='Permission withdrawn',
+                         previous_patches=[dict(name='one.patch', sha256='b'*64)],
+                         patch_refs=[dict(reference='comment:42')])))
+else:
+    sys.exit(1)
+)PY") > 0);
+        queue.close();
+        Options options; options.queueOnly = true; options.queueHelper = helper;
+        MemoryBackend backend; MainWindow window(options, &backend);
+        auto *page = window.findChild<QueuePage *>(); QVERIFY(page);
+        auto *list = page->findChild<QListWidget *>("queueTaskList"); QVERIFY(list);
+        QTRY_COMPARE(list->count(), 1);
+        list->setCurrentRow(0);
+        auto *body = page->findChild<QPlainTextEdit *>("queueTaskBody"); QVERIFY(body);
+        auto *approval = page->findChild<QCheckBox *>("queueTaskApproval"); QVERIFY(approval);
+        QTRY_VERIFY(body->toPlainText().contains("Permission withdrawn"));
+        QVERIFY(body->toPlainText().contains("one.patch"));
+        QVERIFY(body->toPlainText().contains(QString(64, u'b')));
+        QVERIFY(!approval->isEnabled());
+        QCOMPARE(backend.starts, 0);
+        const auto verified = queueTaskWithPatches(QJsonObject{{"task", "Review"},
+            {"patches", QJsonArray{QJsonObject{{"name", "two.patch"}, {"sha256", QString(64, u'c')}}}}});
+        QVERIFY(verified.contains("two.patch"));
+        QVERIFY(verified.contains(QString(64, u'c')));
+    }
     void queueInvalidDetailCannotApproveOrAttach() {
         QTemporaryDir fixture(fixtureTemplate()); QVERIFY(fixture.isValid());
         const QString base = fixture.path();
@@ -452,6 +654,83 @@ else: sys.exit(2)
         auto *body = page->findChild<QPlainTextEdit *>("queueTaskBody"); QVERIFY(body);
         QTRY_VERIFY(body->toPlainText().contains("nepodařilo ověřit"));
         QVERIFY(!approval->isEnabled()); QVERIFY(!confirm->isEnabled());
+        QCOMPARE(backend.starts, 0);
+    }
+    void queueActivityFollowLog() {
+        QTemporaryDir fixture(fixtureTemplate());
+        QVERIFY(fixture.isValid());
+        const auto helper = fixture.filePath("queue.py");
+        const auto cli = fixture.filePath("gpt2codex-github-queue.py");
+        const auto activity = fixture.filePath("activity.json");
+        QVERIFY(g2cmarkertest::write(helper, "print('[]')\n"));
+        QVERIFY(g2cmarkertest::write(cli, R"PY(import pathlib, sys
+if sys.argv[-1] == 'gui-activity':
+    print(pathlib.Path(__file__).with_name('activity.json').read_text())
+elif sys.argv[-1] == 'gui-list':
+    print('[]')
+else:
+    sys.exit(2)
+)PY"));
+        auto publish = [&](int count) {
+            QJsonArray events;
+            for (int i = 1; i <= count; ++i) {
+                events.append(QStringLiteral("event %1").arg(i));
+            }
+            const QJsonArray rows{
+                QJsonObject{{"number", 21}, {"project", "alpha"}, {"queue_status", "running"}, {"events", events}},
+                QJsonObject{{"number", 22}, {"project", "beta"}, {"queue_status", "running"}, {"events", events}},
+            };
+            return g2cmarkertest::write(activity, QJsonDocument(rows).toJson(QJsonDocument::Compact));
+        };
+        QVERIFY(publish(1));
+        Options options;
+        options.bridgeCli = QStringLiteral("/bin/false");
+        options.queueConfig = fixture.filePath("queue.json");
+        QVERIFY(g2cmarkertest::write(options.queueConfig, R"({"version":1,"project_roots":{}})"));
+        options.queueHelper = helper;
+        MemoryBackend backend;
+        MainWindow window(options, &backend);
+        window.show();
+        auto *tabs = window.findChild<QTabWidget *>();
+        QVERIFY(tabs);
+        QTRY_COMPARE(tabs->findChildren<QueueActivityPage *>().size(), 2);
+        const auto pages = tabs->findChildren<QueueActivityPage *>();
+        auto *alpha = pages.at(0)->number() == 21 ? pages.at(0) : pages.at(1);
+        auto *beta = pages.at(0)->number() == 22 ? pages.at(0) : pages.at(1);
+        auto *alphaFollow = alpha->findChild<QPushButton *>("queueActivityFollowLog");
+        auto *betaFollow = beta->findChild<QPushButton *>("queueActivityFollowLog");
+        auto *alphaEvents = alpha->findChild<QPlainTextEdit *>("queueActivityEvents");
+        auto *betaEvents = beta->findChild<QPlainTextEdit *>("queueActivityEvents");
+        QVERIFY(alphaFollow && betaFollow && alphaEvents && betaEvents);
+        QCOMPARE(alphaFollow->text(), QStringLiteral("Follow log"));
+        QVERIFY(alphaFollow->isCheckable() && alphaFollow->isChecked());
+        QVERIFY(betaFollow->isCheckable() && betaFollow->isChecked());
+
+        tabs->setCurrentWidget(alpha);
+        QVERIFY(publish(120));
+        QTRY_VERIFY(alphaEvents->toPlainText().endsWith("event 120"));
+        auto *alphaScroll = alphaEvents->verticalScrollBar();
+        QVERIFY(alphaScroll->maximum() > 20);
+        QCOMPARE(alphaScroll->value(), alphaScroll->maximum());
+        alphaScroll->setValue(20);
+        QVERIFY(alphaFollow->isChecked());
+        alphaFollow->click();
+        QVERIFY(!alphaFollow->isChecked() && betaFollow->isChecked());
+
+        QVERIFY(publish(140));
+        QTRY_VERIFY(alphaEvents->toPlainText().endsWith("event 140"));
+        QCOMPARE(alphaScroll->value(), 20);
+        tabs->setCurrentWidget(beta);
+        QVERIFY(betaEvents->toPlainText().endsWith("event 140"));
+        auto *betaScroll = betaEvents->verticalScrollBar();
+        QVERIFY(betaScroll->maximum() > 0);
+        QCOMPARE(betaScroll->value(), betaScroll->maximum());
+        tabs->setCurrentWidget(alpha);
+        QVERIFY(!alphaFollow->isChecked());
+        QCOMPARE(alphaScroll->value(), 20);
+        alphaFollow->click();
+        QVERIFY(alphaFollow->isChecked());
+        QCOMPARE(alphaScroll->value(), alphaScroll->maximum());
         QCOMPARE(backend.starts, 0);
     }
     void markerHelperAndWatcherThreeSessions() {
