@@ -339,9 +339,17 @@ escapuje Markdown a odmítá řídicí/hidden znaky, nové řádky uvnitř polí
 protokolové markery, URL, absolutní cesty, konfigurační/kódovou syntaxi,
 citlivé názvy a běžné vzory přihlašovacích údajů i dlouhé neprůhledné řetězce.
 Krátké názvy souborů tvaru `g2c-…` s příponou procházejí stejnými kontrolami.
-Hash přesně shodný s ověřenou přílohou z manifestu Workeru se v prose nahradí
-popisem. Model má popsat výsledek ověření bez opisování hashů.
-Podezřelá jediná položka vyřadí **celý** detail, bez částečného salvagingu.
+Otisk přesně shodný s ověřenou přílohou z manifestu Workeru se v běžném textu
+nahradí popisem. Model má popsat výsledek ověření bez opisování otisků a vyhnout
+se souvislým úsekům 32 a více ASCII písmen, číslic, podtržítek, spojovníků nebo
+plusů. Dlouhý popisný název patří do `files` jako přesná relativní cesta ke
+skutečnému zdrojovému souboru nebo dokumentaci. Worker kontroluje komponenty
+cesty a případné symlinky bez čtení obsahu souboru.
+Po kontrole identity, schématu, limitů a režimu Worker vynechá jednotlivé
+nevyhovující texty. Zobrazí pevné oznámení o vynechání a uloží jen kód, pole
+a index. Fallback použije při neověřeném reportu nebo bez použitelného
+výsledku v provedené práci, souborech a testech. Automatický výběr artefaktů
+vyžaduje, aby celý report prošel také původním filtrem.
 Prozaický whitelist zahrnuje také pomlčky U+2013 a U+2014. Právě U+2014
 ve validním finálním JSON read-only #14 dříve chybně vyvolala fallback;
 capture přes CLI i identita reportu byly lokálně ověřeny jako správné.
@@ -350,7 +358,8 @@ a Další krok. Výsledek je workerem známý stav/exit, nikoli odhad úspěchu 
 Prázdný seznam souborů znamená žádné dle reportu; prázdné testy jsou neuvedené.
 Fallback zachovává Issue, SHA, stav/exit a `Podrobný handoff: nedostupný`;
 v rubrikách přiznává neověřitelné či neuvedené údaje, bez domyšlených souborů
-nebo PASS. Staré uložené komentáře se nepřerenderují ani znovu nepublikují.
+nebo PASS. Přepočet starého publikovaného fallbacku vyžaduje explicitní opravu
+operátorem.
 
 Tyto kontroly nejsou dokonalý DLP filtr ani důkaz pravdivosti modelu. Detail je
 výslovně označen jako report Codexu bez nezávislého ověření. Krátký přirozený
@@ -393,6 +402,24 @@ python3 -B ./gpt2codex-github-queue.py publish-handoff N
 První příkaz zobrazí bezpečné body a diagnostiku. Druhý pouze reconciliuje
 nebo odešle již uložený bezpečný handoff, nepotřebuje nový ruční souhlas a
 nemá cestu ke spuštění Codexu. Vrací 0 pro potvrzenou publikaci, jinak 2.
+
+Z ověřeného checkoutu s hotfixem na původním hostu lze připravit opravu
+dokončené úlohy. Nahraďte `N` číslem Issue a `SHA` celým schváleným digestem.
+
+```sh
+python3 -E -s -B ./gpt2codex-github-queue.py correct-handoff N --expect-digest SHA
+python3 -E -s -B ./gpt2codex-github-queue.py correct-handoff N --expect-digest SHA --apply
+```
+
+První příkaz zobrazí bezpečný náhled z původního finálního JSON bez zápisu
+a síťového volání. Druhý ověří původní Issue i přesný fallback od účtu
+publisheru a přidá samostatný opravný komentář. Původní komentář a výsledek
+úlohy zůstávají v historii. Při ztrátě potvrzení zopakujte příkaz s `--apply`.
+Použije uloženou opravu a ověří její doručení bez dalšího POST při nejasném
+výsledku. Chybějící nebo neověřitelný původní JSON odmítne první opravu
+s pevným důvodem. Oprava nepotřebuje přepnutí runtime, spuštění Codexu ani
+publikaci artefaktů.
+
 Ruční `publish-summary N FILE.md` zůstává samostatnou cestou pro **delší,
 vědomě zkontrolovaný** text s přesným interaktivním `PUBLIKUJI N`; automatický
 publisher ho nevolá. Nemazat durable state ani claim pro opravu publikace.

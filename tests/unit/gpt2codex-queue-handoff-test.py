@@ -153,7 +153,7 @@ class HandoffTests(base.QueueTests):
         execute.assert_not_called()
         job = self.handoff_job()
         self.assertEqual((job['status'], job['thread_id']), ('done', thread))
-        expected = {'valid': 'structured_report', 'missing': 'report_rejected:report_open',
+        expected = {'valid': 'structured_report', 'missing': 'report_rejected:report_missing',
                     'corrupt': 'report_rejected:report_format'}
         self.assertEqual(job['handoff']['report_diagnostic'], expected.get(variant, 'report_rejected:identity'))
         body = job['handoff']['body']
@@ -177,6 +177,7 @@ class HandoffTests(base.QueueTests):
     def valid_report(self, item):
         return {'issue': item['number'], 'request_sha256': item['digest'],
                 'run_nonce': item['_handoff_nonce'],
+                'artifacts': [],
                 'implemented': ['Doplněno automatické předání výsledku.'],
                 'files': [] if item['mode'] == 'read-only' else ['worker.py'],
                 'tests': [{'name': 'Offline regrese', 'status': 'PASS'},
@@ -235,7 +236,8 @@ class HandoffTests(base.QueueTests):
             report['implemented'][0] = f'Ověřen SHA256 {value}.'
             path.write_text(json.dumps(report))
             body, why = handoff.render(job, path)
-            self.assertEqual(why, 'report_rejected:long_word:implemented:0')
+            self.assertEqual(why, 'structured_report_partial:long_word:implemented:0')
+            self.assertIn(handoff.safe_text('Soubor g2c-issue-attachment-smoke.txt nevznikl.'), body)
             if value != job['digest']:  # The request digest is already in the trusted header.
                 self.assertNotIn(value, body)
 
@@ -316,7 +318,7 @@ import json, pathlib, sys
 args=sys.argv
 schema=json.loads(pathlib.Path(args[args.index('--output-schema')+1]).read_text())
 p=schema['properties']
-report={k:[] for k in ('implemented','files','tests','limitations','next_step')}
+report={k:[] for k in ('implemented','files','tests','limitations','next_step','artifacts')}
 report.update({k:p[k]['enum'][0] for k in ('issue','request_sha256','run_nonce')})
 report['implemented']=['První nadpis README.md: Ukázka — místní nástroj.']
 prompt=sys.stdin.read()
@@ -359,6 +361,59 @@ print('PRIVATE_STDOUT_SENTINEL')
             with self.subTest(name=name), self.assertRaises(ValueError):
                 handoff.safe_text(name, path=True)
 
+    def test_long_source_path_and_unsafe_next_step_keep_detail_without_artifacts(self):
+        api = self.prepare()
+        source = 'src/main/java/example/RemotePublicationReconciliationService.java'
+        path = self.project / source
+        path.parent.mkdir(parents=True)
+        path.touch()
+        opaque = 'a' * 40
+        with mock.patch.object(queue, 'prepare_artifact_outbox') as artifacts:
+            self.run_report(api, lambda d: d.update(files=[source],
+                            next_step=[opaque, 'Zkontrolovat výsledek.'], artifacts=['report.md']))
+        artifacts.assert_not_called()
+        out = self.handoff_job()['handoff']
+        self.assertEqual(out['report_diagnostic'], 'structured_report_partial:long_word:next_step:0')
+        self.assertIn('RemotePublicationReconciliationService\\.java', out['body'])
+        self.assertIn('Offline regrese: PASS', out['body'])
+        self.assertIn('Zkontrolovat výsledek', out['body'])
+        self.assertIn('Položky vynechány po bezpečnostní kontrole.', out['body'])
+        self.assertNotIn(opaque, out['body'])
+
+    def test_expanded_path_alone_cannot_unlock_artifact_outbox(self):
+        api = self.prepare()
+        source = 'docs/remote-publication-reconciliation-guide.md'
+        path = self.project / source
+        path.parent.mkdir()
+        path.touch()
+        with mock.patch.object(queue, 'prepare_artifact_outbox') as artifacts:
+            self.run_report(api, lambda d: d.update(files=[source], artifacts=['report.md']))
+        artifacts.assert_not_called()
+        self.assertEqual(self.handoff_job()['handoff']['report_diagnostic'], 'structured_report')
+
+    def test_paths_reject_private_names_traversal_and_symlinks(self):
+        outside = self.root / 'outside'
+        outside.mkdir()
+        (outside / 'External.java').touch()
+        (self.project / 'external').symlink_to(outside, target_is_directory=True)
+        (self.project / 'Link.java').symlink_to(outside / 'External.java')
+        random_file = 'a5f8f2dcbc8e45c3bc82a9e3ca0c90bcf3c1a8.java'
+        (self.project / random_file).touch()
+        api = self.prepare()
+        rejected = ['src/Private/Example.java', 'src/ghp_EXAMPLE.java',
+                    '.log/handoff-guide.md', 'src/../Example.java', '/tmp/Example.java',
+                    'external/External.java', 'Link.java', random_file]
+        self.run_report(api, lambda d: d.update(files=['worker.py', *rejected[:7]],
+                                               next_step=['Ověřit výsledek.']))
+        out = self.handoff_job()['handoff']
+        self.assertTrue(handoff.has_detail(out['report_diagnostic']))
+        self.assertIn('worker\\.py', out['body'])
+        self.assertNotIn('Example', out['body'])
+        for value in [*rejected, 'src/Bad\nFile.java', 'G2C-HANDOFF/1',
+                      'MissingRemotePublicationReconciliationService.java']:
+            with self.subTest(path=value), self.assertRaises(handoff.ReportRejected):
+                handoff.safe_text(value, path=True, root=self.project)
+
     def test_sensitive_and_ambiguous_reports_fail_closed(self):
         api = self.prepare()
         self.run_report(api)
@@ -386,6 +441,7 @@ print('PRIVATE_STDOUT_SENTINEL')
             with self.subTest(value=value):
                 data = self.valid_report(item)
                 data['implemented'] = [value]
+                data.update(files=[], tests=[])
                 path.write_text(json.dumps(data))
                 path.chmod(0o600)
                 body, why = handoff.render(job, path)
@@ -405,8 +461,10 @@ print('PRIVATE_STDOUT_SENTINEL')
                      lambda d: d.update(run_nonce='wrong'), lambda d: d.update(request_sha256='wrong'),
                      lambda d: d.update(implemented=['x'*221]),
                      lambda d: d.update(implemented=['text']*9),
-                     lambda d: d.update(files=['../file']), lambda d: d.update(files=['/file']),
-                     lambda d: d.update(files=['dir/.env']),
+                     lambda d: d.update(files=[{'path': 'worker.py'}]),
+                     lambda d: d.pop('artifacts'),
+                     lambda d: d.update(artifacts=['a.md'] * 5),
+                     lambda d: d.update(artifacts={'file': 'a.md'}),
                      lambda d: d.update(tests=[{'name':'Test','status':'MAYBE'}])]
         for mutate in mutations:
             d = copy.deepcopy(data)
@@ -430,7 +488,7 @@ print('PRIVATE_STDOUT_SENTINEL')
         self.assertIn('\\*omezeně\\*', api.comments[-1][1])
         job = self.handoff_job()
         data = self.valid_report({**job, '_handoff_nonce':job['handoff_nonce']})
-        data.update({k: ['*' * 220] * 8 for k in ('implemented', 'limitations', 'next_step')})
+        data.update({k: ['x' + '*' * 219] * 8 for k in ('implemented', 'limitations', 'next_step')})
         path = self.store.log_dir / 'large.json'
         path.write_text(json.dumps(data, ensure_ascii=False))
         path.chmod(0o600)
@@ -652,6 +710,87 @@ print('PRIVATE_STDOUT_SENTINEL')
         popen.assert_not_called()
         self.assertEqual(api.comments, comments)
         self.assertEqual(self.store.file.read_bytes(), before)
+
+    def published_old_fallback(self):
+        api = self.prepare()
+        project_report = handoff.project_report
+        with mock.patch.object(handoff, 'project_report',
+                               side_effect=lambda job, obj: project_report(job, obj, legacy=True)):
+            self.run_report(api, lambda d: d.update(next_step=['a' * 40], artifacts=['report.md']))
+        job = self.handoff_job()
+        self.assertEqual(job['handoff']['report_diagnostic'], 'report_rejected:long_word:next_step:0')
+        return api, job
+
+    def test_explicit_correction_preview_and_lost_ack_preserve_history(self):
+        api, original = self.published_old_fallback()
+        digest = original['digest']
+        before = self.store.file.read_bytes()
+        args = ['--repo-root', str(self.root), 'correct-handoff', '14', '--expect-digest', digest]
+        with mock.patch.object(queue, 'load_config', return_value=self.cfg), \
+                mock.patch.object(Path, 'mkdir') as mkdir, \
+                mock.patch.object(queue.Store, 'lock') as lock, \
+                mock.patch.object(queue, 'read_token') as token, \
+                mock.patch.object(queue, 'GitHub') as network:
+            self.assertEqual(queue.main(args), 0)
+        for operation in (mkdir, lock, token, network):
+            operation.assert_not_called()
+        self.assertEqual(self.store.file.read_bytes(), before)
+        self.assertEqual(api.posts, 1)
+        api.failure = 'timeout_after'
+        with mock.patch.object(queue, 'run_exec') as execute, \
+                mock.patch.object(queue, 'publish_artifacts') as artifacts:
+            self.assertFalse(queue.correct_handoff(api, self.store, self.cfg, 14, digest))
+            self.assertEqual(self.handoff_job()['handoff_correction']['phase'], 'uncertain')
+            self.assertTrue(queue.correct_handoff(api, queue.Store(self.root), self.cfg, 14, digest))
+            self.assertTrue(queue.correct_handoff(api, self.store, self.cfg, 14, digest))
+        execute.assert_not_called()
+        artifacts.assert_not_called()
+        job = self.handoff_job()
+        correction = job.pop('handoff_correction')
+        self.assertEqual(job, original)
+        self.assertEqual(correction['diagnostic'], 'remote_confirmed')
+        self.assertEqual(correction['attempts'], 1)
+        self.assertEqual(api.posts, 2)
+        self.assertIn('g2c-handoff-correction:', api.comments[-1][1])
+        self.assertIn('Offline regrese: PASS', api.comments[-1][1])
+
+    def test_explicit_correction_checks_claim_report_and_remote_fallback(self):
+        api, job = self.published_old_fallback()
+        digest = job['digest']
+        with self.assertRaisesRegex(queue.QueueError, 'exact Issue digest'):
+            queue.correct_handoff(None, self.store, self.cfg, 14, '0' * 64)
+        with self.assertRaisesRegex(queue.QueueError, 'local host'):
+            queue.correct_handoff(None, self.store, {**self.cfg, 'worker_hostname': 'another'}, 14, digest)
+        original = api.comments.pop()
+        api.extra_comments.append({'body': original[1], 'user': {'id': 99}})
+        with self.assertRaisesRegex(queue.QueueError, 'authored by another account'):
+            queue.correct_handoff(api, self.store, self.cfg, 14, digest)
+        api.comments.append(original)
+        api.values[14]['id'] += 1
+        with self.assertRaisesRegex(queue.QueueError, 'Issue identity mismatch'):
+            queue.correct_handoff(api, self.store, self.cfg, 14, digest)
+        path, = self.store.log_dir.glob('handoff-14-*.final.json')
+        report = json.loads(path.read_text())
+        report['run_nonce'] = '0' * 32
+        path.write_text(json.dumps(report))
+        with self.assertRaisesRegex(queue.QueueError, 'report_rejected:identity'):
+            queue.correct_handoff(None, self.store, self.cfg, 14, digest)
+        path.unlink()
+        with self.assertRaisesRegex(queue.QueueError, 'report_missing'):
+            queue.correct_handoff(None, self.store, self.cfg, 14, digest)
+        path.symlink_to(self.root / 'absent')
+        with self.assertRaisesRegex(queue.QueueError, 'report_open'):
+            queue.correct_handoff(None, self.store, self.cfg, 14, digest)
+        self.assertEqual(api.posts, 1)
+        self.assertEqual(self.handoff_job(), job)
+
+    def test_explicit_correction_never_reposts_without_remote_confirmation(self):
+        api, job = self.published_old_fallback()
+        api.failure = 'timeout_before'
+        for _ in range(2):
+            self.assertFalse(queue.correct_handoff(api, self.store, self.cfg, 14, job['digest']))
+        self.assertEqual(api.posts, 2)
+        self.assertEqual(self.handoff_job()['handoff_correction']['phase'], 'uncertain')
 
     def test_receipt_failure_does_not_suppress_handoff(self):
         api = self.prepare()

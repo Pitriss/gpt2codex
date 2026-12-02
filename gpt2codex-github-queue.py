@@ -99,9 +99,10 @@ def secure_private_file(path, max_size=64 * 1024):
     return path
 
 
-def private_dir(path):
+def private_dir(path, *, create=True):
     path = Path(path)
-    path.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if create:
+        path.mkdir(mode=0o700, parents=True, exist_ok=True)
     st = path.lstat()
     if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.getuid() or st.st_mode & 0o077:
         raise QueueError(f"Private directory ownership/mode invalid: {path.name}")
@@ -913,13 +914,22 @@ def worker_event(store, event, number=None, backend=None, mode=None):
 
 
 class Store:
-    def __init__(self, repo_root):
-        self.tmp_dir = private_dir(repo_root / ".tmp" / "github-queue")
-        self.log_dir = private_dir(repo_root / ".log" / "github-queue")
+    def __init__(self, repo_root, *, publication_only=False):
+        self.tmp_dir = repo_root / ".tmp" / "github-queue"
+        self.log_dir = repo_root / ".log" / "github-queue"
+        if not publication_only:
+            private_dir(self.tmp_dir)
+            private_dir(self.log_dir)
         # Use one durable store for the local CLI and the systemd worker.
         # Codex shells may override XDG_STATE_HOME to a temporary sandbox;
         # honoring that override would split approval/idempotency state.
-        self.state_dir = private_dir(Path.home() / ".local/state" / "gpt2codex" / "github-queue")
+        try:
+            self.state_dir = private_dir(Path.home() / ".local/state" / "gpt2codex" / "github-queue",
+                                         create=not publication_only)
+        except FileNotFoundError:
+            if not publication_only:
+                raise
+            raise QueueError('Original local claim directory missing') from None
         self.file = self.state_dir / "state.json"
         self.lockfile = self.state_dir / "state.lock"
 
@@ -1874,6 +1884,7 @@ def _execute_claimed(api, store, cfg, number, backend, leases, locked_project):
         # Issues 1--12 are explicitly outside the automatic publication scope.
         if number >= 13:
             job["handoff_version"] = 1
+            job["handoff_artifacts_required"] = True
             job["handoff_nonce"] = uuid.uuid4().hex
             item["_handoff_nonce"] = job["handoff_nonce"]
             item["_artifact_report"] = True
@@ -1948,12 +1959,14 @@ def _execute_claimed(api, store, cfg, number, backend, leases, locked_project):
         finished = copy.deepcopy(claimed)
         finished.update(status=status, exit_code=exit_code, finished_at=int(time.time()))
         if finished.get("handoff_version") == 1:
-            body, diagnostic = handoff.render(finished, report_path)
+            def prepare_artifacts(report):
+                prepare_artifact_outbox(cfg, finished, report)
+
+            body, diagnostic = handoff.render(
+                finished, report_path, on_artifacts=prepare_artifacts if result_known else None)
             finished["handoff"] = {"phase": "pending", "body": body,
                                    "report_diagnostic": diagnostic,
                                    "diagnostic": "publication_pending", "attempts": 0}
-            if status in ('done', 'failed') and diagnostic == 'structured_report':
-                prepare_artifact_outbox(cfg, finished, report_path)
         with store.lock():
             state = store.load()
             if state["jobs"].get(str(number)) == claimed:
@@ -2194,7 +2207,7 @@ def artifact_view(job):
 
 def prepare_artifact_outbox(cfg, job, report):
     try:
-        paths = documents.selections(handoff.read_report(report))
+        paths = documents.selections(report)
         if not paths:
             return
         if job.get('artifact_outbox'):
@@ -2477,59 +2490,122 @@ def publish_handoff(api, store, cfg, number):
             return False  # Legacy jobs, including already-running #13, untouched.
         if out["phase"] == "published":
             return True
-        try:
-            api.validate_repo()
-            issue = api.issue(number)  # Closed and subsequently edited issues are OK.
-            if not isinstance(issue, dict) or issue.get("id") != job["id"] or issue.get("number") != number:
-                raise QueueError("Issue identity mismatch")
-            if job.get('previous_unknown'):
-                check_recovery_issue(issue, cfg, job)
-            actor = api.actor_id()
-            # Consume ALL pages before deciding absence. A lookalike from another
-            # account, partial body or raw task text cannot confirm publication.
-            comments = list(api.issue_comments(number))
-            if any(not isinstance(c, dict) or not isinstance(c.get("user"), dict) for c in comments):
-                raise QueueError("Comment identity unavailable")
-            matches = [c for c in comments if c.get("body") == out["body"]
-                       and (c.get("user") or {}).get("id") == actor]
-            if matches:
-                out["phase"] = "published"
-                out["diagnostic"] = "remote_confirmed"
-                save()
-                worker_event(store, "handoff_published", number)
-                return True
-            if out["phase"] in ("posting", "uncertain"):
-                out["phase"] = "uncertain"
-                out["diagnostic"] = "delivery_unknown_no_repost"
-                save()
-                print(f"HANDOFF #{number}: delivery unknown; reconciliation only", file=sys.stderr)
-                return False
-            if job.get('previous_unknown'):
-                check_recovery_issue(api.issue(number), cfg, job)
-            out["phase"] = "posting"
-            out["attempts"] += 1
-            out["diagnostic"] = "post_in_flight"
+        return deliver_handoff(api, cfg, store, job, out, save)
+
+
+def deliver_handoff(api, cfg, store, job, out, save, *, original=None):
+    number = job['number']
+    try:
+        api.validate_repo()
+        issue = api.issue(number)  # Standard handoffs also allow subsequently edited issues.
+        if not isinstance(issue, dict) or issue.get("id") != job["id"] or issue.get("number") != number:
+            raise QueueError("Issue identity mismatch")
+        if original is not None or job.get('previous_unknown'):
+            check_recovery_issue(issue, cfg, job)
+        actor = api.actor_id()
+        # Consume ALL pages before deciding absence. A lookalike from another
+        # account, partial body or raw task text cannot confirm publication.
+        comments = list(api.issue_comments(number))
+        if any(not isinstance(c, dict) or not isinstance(c.get("user"), dict) for c in comments):
+            raise QueueError("Comment identity unavailable")
+        authored = {c['body'] for c in comments if isinstance(c.get('body'), str)
+                    and type(c['user'].get('id')) is int and c['user']['id'] == actor}
+        if original is not None and original['body'] not in authored:
+            raise QueueError('Original fallback missing or authored by another account')
+        if out['body'] in authored:
+            out["phase"] = "published"
+            out["diagnostic"] = "remote_confirmed"
             save()
-            try:
-                api.comment(number, out["body"])
-            except PostRejected:
-                out["phase"] = "pending"
-                out["diagnostic"] = "post_rejected_retry_publication"
-            except Exception:
-                # No exception text, URLs, payloads, tokens or raw network data.
-                out["phase"] = "uncertain"
-                out["diagnostic"] = "delivery_unknown_no_repost"
-            else:
-                out["phase"] = "published"
-                out["diagnostic"] = "post_acknowledged"
-            save()
-        except (QueueError, OSError, ValueError, TypeError):
-            out["diagnostic"] = "reconciliation_unavailable"
-            save()
-        if out["phase"] == "published":
             worker_event(store, "handoff_published", number)
-        print(f"HANDOFF #{number}: {out['phase']} ({out['diagnostic']})", flush=True)
-        return out["phase"] == "published"
+            return True
+        if out["phase"] in ("posting", "uncertain"):
+            out["phase"] = "uncertain"
+            out["diagnostic"] = "delivery_unknown_no_repost"
+            save()
+            print(f"HANDOFF #{number}: delivery unknown; reconciliation only", file=sys.stderr)
+            return False
+        if original is not None or job.get('previous_unknown'):
+            check_recovery_issue(api.issue(number), cfg, job)
+        out["phase"] = "posting"
+        out["attempts"] += 1
+        out["diagnostic"] = "post_in_flight"
+        save()
+        try:
+            api.comment(number, out["body"])
+        except PostRejected:
+            out["phase"] = "pending"
+            out["diagnostic"] = "post_rejected_retry_publication"
+        except Exception:
+            # No exception text, URLs, payloads, tokens or raw network data.
+            out["phase"] = "uncertain"
+            out["diagnostic"] = "delivery_unknown_no_repost"
+        else:
+            out["phase"] = "published"
+            out["diagnostic"] = "post_acknowledged"
+        save()
+    except (QueueError, OSError, ValueError, TypeError) as exc:
+        if original is not None:
+            if isinstance(exc, QueueError):
+                raise
+            raise QueueError('Correction publication evidence unavailable') from None
+        out["diagnostic"] = "reconciliation_unavailable"
+        save()
+    if out["phase"] == "published":
+        worker_event(store, "handoff_published", number)
+    print(f"HANDOFF #{number}: {out['phase']} ({out['diagnostic']})", flush=True)
+    return out["phase"] == "published"
+
+
+def fallback_correction(job, store, cfg, number, digest):
+    if not job:
+        raise QueueError('Original local claim missing')
+    if (job.get('number') != number or job.get('digest') != digest
+            or type(job.get('id')) is not int or job['id'] <= 0
+            or job.get('worker_host') != cfg['worker_hostname']
+            or job.get('project') not in cfg['project_roots']
+            or job.get('status') not in ('done', 'failed')
+            or type(job.get('exit_code')) is not int or job.get('handoff_version') != 1
+            or not isinstance(job.get('handoff_nonce'), str)
+            or not re.fullmatch(r'[0-9a-f]{32}', job['handoff_nonce'])):
+        raise QueueError('Completed claim with exact Issue digest, local host and turn nonce required')
+    original = job.get('handoff')
+    if (not original or original.get('phase') != 'published'
+            or original.get('body') != handoff.fallback_body(job)):
+        raise QueueError('An original published fallback is required')
+    if 'handoff_correction' in job:
+        return job['handoff_correction']
+    root = secure_project_dir(cfg['project_roots'][job['project']])
+    if job.get('artifact_root') != root:
+        raise QueueError('Registered project root differs from the original claim')
+    report = store.log_dir / f"handoff-{number}-{job['handoff_nonce']}.final.json"
+    body, diagnostic = handoff.render(job, report)
+    if not handoff.has_detail(diagnostic):
+        raise QueueError(f'Original turn report unavailable for correction ({diagnostic})')
+    heading, rest = body.split('\n', 1)
+    body = (heading + '\nOprava původního stručného handoffu.\n' + rest).removesuffix(handoff.marker(job))
+    body += handoff.marker(job).replace('g2c-handoff:', 'g2c-handoff-correction:', 1)
+    if len(body.encode('utf-8')) > handoff.MAX_HANDOFF:
+        raise QueueError('Corrected handoff exceeds the comment limit')
+    return {'phase': 'pending', 'body': body, 'attempts': 0,
+            'report_diagnostic': diagnostic, 'diagnostic': 'publication_pending'}
+
+
+def correct_handoff(api, store, cfg, number, digest):
+    """Preview without writes, or explicitly publish only a fallback correction."""
+    if api is None:
+        # State is atomically replaced. Reading this snapshot needs no lock file.
+        job = store.load()['jobs'].get(str(number))
+        out = fallback_correction(job, store, cfg, number, digest)
+        print(f"HANDOFF CORRECTION #{number}: {out['phase']} report={out['report_diagnostic']}")
+        print(out['body'])
+        return True
+
+    with publication(store, number) as (job, save):
+        out = fallback_correction(job, store, cfg, number, digest)
+        if out['phase'] == 'published':
+            return True
+        job['handoff_correction'] = out
+        return deliver_handoff(api, cfg, store, job, out, save, original=job['handoff'])
 
 
 def reconcile_handoffs(api, store, cfg):
@@ -2900,6 +2976,10 @@ def main(argv=None):
     recovery.add_argument('number', type=int)
     recovery.add_argument('--expect-digest', required=True)
     recovery.add_argument('--apply', action='store_true', help='Adopt verified result and reconcile its correction')
+    correction = sub.add_parser('correct-handoff', help='Preview or publish a correction of a published fallback')
+    correction.add_argument('number', type=int)
+    correction.add_argument('--expect-digest', required=True)
+    correction.add_argument('--apply', action='store_true', help='Verify the remote fallback and publish its correction')
     pub_artifact = sub.add_parser('publish-artifact', help='Publish one explicit project-relative text file')
     pub_artifact.add_argument('number', type=int)
     pub_artifact.add_argument('file')
@@ -2991,7 +3071,9 @@ def main(argv=None):
             switch_runtime(path, store, args.mode, args.revision)
         print(json.dumps(runtime_status(path, store)))
         return 0
-    cfg = bind_runtime(load_config(args.config))
+    # This operator-only publication command may run from a patched checkout
+    # with the selected workspace while the installed worker stays in place.
+    cfg = bind_runtime(load_config(args.config), require_local=args.action != 'correct-handoff')
     cfg['_preapproval_config_path'] = str(Path(args.config).expanduser().absolute())
     repo_root = (runtime.workspace(cfg, args.repo_root) if cfg.get('_runtime')
                  else Path(args.repo_root or Path(__file__).resolve().parent).resolve(strict=True))
@@ -3041,6 +3123,12 @@ def main(argv=None):
     if args.action == "handoff-status":
         handoff_status(Store(repo_root), args.number)
         return 0
+    if args.action == 'correct-handoff':
+        if args.number <= 0 or not re.fullmatch(r'[0-9a-f]{64}', args.expect_digest):
+            raise QueueError('A positive Issue number and full approved digest are required')
+        api = GitHub(read_token(cfg), cfg['repository']) if args.apply else None
+        return 0 if correct_handoff(api, Store(repo_root, publication_only=True), cfg,
+                                    args.number, args.expect_digest) else 2
     if args.action == 'recover-result':
         if args.number <= 0 or not re.fullmatch(r'[0-9a-f]{64}', args.expect_digest):
             raise QueueError('A positive Issue number and full approved digest are required')

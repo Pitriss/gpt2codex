@@ -1,3 +1,10 @@
+gpt2codex (0.1.6) unstable; urgency=medium
+
+  * Fix false positive handoff validation and preserve safe report entries.
+  * Support correction of previously published fallback handoffs.
+
+ -- Pitriss <5106460+Pitriss@users.noreply.github.com>  Wed, 02 Dec 2026 09:41:51 +0100
+
 gpt2codex (0.1.5) unstable; urgency=medium
 
   * Default new Queue configurations to project-screen and keep polling
