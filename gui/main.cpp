@@ -2,12 +2,14 @@
 // The Rust CLI is the authority for session identity and lifecycle.
 // No screen start, screen -X, Codex prompt submission, or MCP write operation.
 #include "backend_interface.h"
+#include "queue_scrollback.h"
 #include "terminal_theme.h"
 #include "paste_shortcut_filter.h"
 #include "attention_source.h"
 #include "marker_attention_source.h"
 
 #include <QAction>
+#include <QDesktopServices>
 #include <QDialog>
 #include <QDialogButtonBox>
 #include <QJsonDocument>
@@ -24,6 +26,7 @@
 #include <QKeySequence>
 #include <QMetaObject>
 #include <QMimeData>
+#include <QMouseEvent>
 #include <QDir>
 #include <QEvent>
 #include <QElapsedTimer>
@@ -111,6 +114,7 @@ struct Options {
     QString queueConfig;
     QString queueRepoRoot;    // Mutable worker checkout, never the installed script directory.
     QString queueRootError;
+    QString runtimeMode;
     bool queueOnly = false;
     bool selfTest = false;
     bool themeProbe = false;
@@ -205,20 +209,82 @@ bool queueAllowedProjects(const QString &path, QSet<QString> &ids, QString &erro
     return true;
 }
 
-bool parseOptions(const QStringList &arguments, Options &options, QString &error) {
-    options.bridgeCli = QCoreApplication::applicationDirPath() + QStringLiteral("/gpt2codex");
-    if (!QFileInfo(options.bridgeCli).isExecutable()) {
-        options.bridgeCli = QStandardPaths::findExecutable(QStringLiteral("gpt2codex"));
-        if (options.bridgeCli.isEmpty()) {
-            for (const QString &build : {QStringLiteral("release"), QStringLiteral("debug")}) {
-                const QString candidate = QString::fromUtf8(G2C_GUI_SOURCE_ROOT)
-                    + QStringLiteral("/target/") + build + QStringLiteral("/gpt2codex");
-                if (QFileInfo(candidate).isFile() && QFileInfo(candidate).isExecutable()) {
-                    options.bridgeCli = candidate; break;
-                }
-            }
+// A configured variant must match this running GUI and all helper arguments.
+bool enforceQueueRuntime(Options &options, bool guardOnly, QString &error,
+                         const QString &registryDefault = defaultBridgeConfig()) {
+    if (options.queueConfig.isEmpty() && options.runtimeMode.isEmpty()) { return true; }
+    QFile config(options.queueConfig);
+    if (!config.open(QIODevice::ReadOnly) || config.size() > 65536) {
+        if (options.runtimeMode.isEmpty()) { return true; }
+        error = QStringLiteral("Konfigurace runtime není dostupná.");
+        return false;
+    }
+    const QJsonObject cfg = QJsonDocument::fromJson(config.readAll()).object();
+    if (!cfg.contains("runtime_mode") && !cfg.contains("runtime_paths") && options.runtimeMode.isEmpty()) {
+        return true;
+    }
+    const QString mode = cfg.value("runtime_mode").toString(QStringLiteral("prod"));
+    QJsonObject paths = cfg.value("runtime_paths").toObject().value(mode).toObject();
+    if (mode == QStringLiteral("prod") && !cfg.value("runtime_paths").toObject().contains(mode)) {
+        paths = {{"bridge_cli", "/usr/bin/gpt2codex"}, {"gui", "/usr/bin/gpt2codex-gui"},
+                 {"queue_dir", "/usr/share/gpt2codex"}};
+    }
+    const QString registry = cfg.value("registry_config").toString(registryDefault);
+    const QFileInfo bridge(paths.value("bridge_cli").toString());
+    const QFileInfo gui(paths.value("gui").toString());
+    const QFileInfo queue(paths.value("queue_dir").toString());
+    const QFileInfo helper(QDir(queue.canonicalFilePath()).filePath("gpt2codex_queue_screen.py"));
+    if ((mode != QStringLiteral("prod") && mode != QStringLiteral("dev")) || paths.size() != 3
+        || !bridge.isAbsolute() || !bridge.isFile() || !bridge.isExecutable()
+        || !gui.isAbsolute() || !gui.isFile() || !gui.isExecutable()
+        || gui.canonicalFilePath() != QFileInfo(QCoreApplication::applicationFilePath()).canonicalFilePath()
+        || !queue.isAbsolute() || !queue.isDir() || !helper.isFile() || helper.isSymLink()
+        || (!options.bridgeCli.isEmpty() && QFileInfo(options.bridgeCli).canonicalFilePath() != bridge.canonicalFilePath())
+        || (!options.queueHelper.isEmpty() && QFileInfo(options.queueHelper).canonicalFilePath() != helper.canonicalFilePath())
+        || !QFileInfo(registry).isAbsolute()
+        || (!options.config.isEmpty() && QDir::cleanPath(options.config) != QDir::cleanPath(registry))
+        || (guardOnly && options.runtimeMode != mode)) {
+        error = QStringLiteral("GUI a Queue runtime nesouhlasí nebo chybí build. Otevři GUI přes spouštěč runtime.");
+        return false;
+    }
+    options.bridgeCli = bridge.canonicalFilePath();
+    options.queueHelper = helper.canonicalFilePath();
+    options.runtimeMode = mode;
+    options.config = registry;
+    return true;
+}
+
+bool queueRuntimeCurrent(const Options &options) {
+    Options copy = options;
+    QString error;
+    return enforceQueueRuntime(copy, true, error);
+}
+
+QString localBridgeCli() {
+    const QString sibling = QCoreApplication::applicationDirPath() + QStringLiteral("/gpt2codex");
+    if (QFileInfo(sibling).isExecutable()) { return sibling; }
+    const QString installed = QStandardPaths::findExecutable(QStringLiteral("gpt2codex"));
+    if (!installed.isEmpty()) { return installed; }
+    for (const QString &build : {QStringLiteral("release"), QStringLiteral("debug")}) {
+        const QString candidate = QString::fromUtf8(G2C_GUI_SOURCE_ROOT)
+            + QStringLiteral("/target/") + build + QStringLiteral("/gpt2codex");
+        if (QFileInfo(candidate).isFile() && QFileInfo(candidate).isExecutable()) {
+            return candidate;
         }
     }
+    return {};
+}
+
+struct OptionDefaults {
+    QString bridgeCli;
+    QString registryConfig;
+    QString queueConfig;
+    std::function<QString()> queueHelper = localQueueHelper;
+};
+
+bool parseOptions(const QStringList &arguments, Options &options, QString &error,
+                  const OptionDefaults &defaults = {localBridgeCli(), defaultBridgeConfig(), defaultQueueConfig()}) {
+    options.bridgeCli = defaults.bridgeCli;
     bool sawBridgeCli = false;
     bool sawConfig = false;
     for (int i = 1; i < arguments.size(); ++i) {
@@ -238,6 +304,8 @@ bool parseOptions(const QStringList &arguments, Options &options, QString &error
             sawBridgeCli = true;
         } else if (arg == QStringLiteral("--queue-helper") && options.queueHelper.isEmpty() && i + 1 < arguments.size()) {
             options.queueHelper = arguments.at(++i);
+        } else if (arg == QStringLiteral("--queue-repo-root") && options.queueRepoRoot.isEmpty() && i + 1 < arguments.size()) {
+            options.queueRepoRoot = arguments.at(++i);
         } else if (arg == QStringLiteral("--queue-config") && options.queueConfig.isEmpty() && i + 1 < arguments.size()) {
             options.queueConfig = arguments.at(++i);
         } else if (arg == QStringLiteral("--config") && !sawConfig && i + 1 < arguments.size()) {
@@ -248,6 +316,16 @@ bool parseOptions(const QStringList &arguments, Options &options, QString &error
             return false;
         }
     }
+    if (options.queueConfig.isEmpty()) { options.queueConfig = defaults.queueConfig; }
+    if (!QFileInfo(options.queueConfig).isAbsolute()) {
+        error = QStringLiteral("--queue-config vyžaduje absolutní cestu");
+        return false;
+    }
+    const QString discoveredBridge = options.bridgeCli;
+    if (!sawBridgeCli) { options.bridgeCli.clear(); }
+    if (!enforceQueueRuntime(options, false, error, defaults.registryConfig)) { return false; }
+    if (options.config.isEmpty()) { options.config = defaults.registryConfig; }
+    if (options.bridgeCli.isEmpty()) { options.bridgeCli = discoveredBridge; }
     const QFileInfo cli(options.bridgeCli);
     if ((!cli.isAbsolute() || !cli.isFile() || !cli.isExecutable()) && (!options.queueOnly || sawBridgeCli)) {
         error = QStringLiteral("Bridge CLI musí být existující spustitelný absolutní soubor: %1").arg(options.bridgeCli);
@@ -258,14 +336,8 @@ bool parseOptions(const QStringList &arguments, Options &options, QString &error
         error = QStringLiteral("--config vyžaduje absolutní cestu");
         return false;
     }
-    if (options.config.isEmpty()) { options.config = defaultBridgeConfig(); }
-    if (options.queueConfig.isEmpty()) { options.queueConfig = defaultQueueConfig(); }
-    if (!QFileInfo(options.queueConfig).isAbsolute()) {
-        error = QStringLiteral("--queue-config vyžaduje absolutní cestu");
-        return false;
-    }
     if (options.queueHelper.isEmpty()) {
-        options.queueHelper = localQueueHelper();
+        options.queueHelper = defaults.queueHelper();
     }
     if (!options.queueHelper.isEmpty()) {
         const QFileInfo helper(options.queueHelper);
@@ -280,7 +352,17 @@ bool parseOptions(const QStringList &arguments, Options &options, QString &error
             return false;
         }
         options.queueHelper = helper.canonicalFilePath();
-        options.queueRepoRoot = queueWorkingRoot(options.queueConfig, options.queueHelper);
+        if (options.queueRepoRoot.isEmpty()) {
+            options.queueRepoRoot = queueWorkingRoot(options.queueConfig,
+                options.runtimeMode.isEmpty() ? options.queueHelper : QString());
+        } else {
+            const QFileInfo root(options.queueRepoRoot);
+            if (!root.isAbsolute() || !root.isDir()) {
+                error = QStringLiteral("--queue-repo-root vyžaduje existující absolutní adresář.");
+                return false;
+            }
+            options.queueRepoRoot = root.canonicalFilePath();
+        }
         if (options.queueRepoRoot.isEmpty()) {
             options.queueRootError = QStringLiteral("GitHub Queue: nelze určit pracovní adresář workeru. "
                 "V %1 ověř project_roots.gpt2codex a existující .tmp/.log.")
@@ -328,7 +410,8 @@ QString readBackendPreference() {
 class BackendRegistry final {
 public:
     BackendRegistry() : BackendRegistry(nullptr) {}
-    explicit BackendRegistry(Gpt2CodexTerminalBackend *provider) {
+    explicit BackendRegistry(Gpt2CodexTerminalBackend *provider, QString mode = {})
+        : mode_(std::move(mode)) {
         if (provider) { providers_.insert(provider->id(), provider); return; }
         load(QString::fromLatin1(backendKonsole));
         load(QString::fromLatin1(backendQTerm));
@@ -373,10 +456,13 @@ public:
 private:
     void load(const QString &id) {
         const QString filename = QStringLiteral("libgpt2codex-backend-%1.so").arg(id);
-        const QStringList directories{
-            QCoreApplication::applicationDirPath() + QStringLiteral("/gpt2codex-backends"),
-            QString::fromUtf8(G2C_INSTALLED_BACKEND_DIR)
-        };
+        QStringList directories;
+        if (mode_ != QStringLiteral("prod")) {
+            directories << QCoreApplication::applicationDirPath() + QStringLiteral("/gpt2codex-backends");
+        }
+        if (mode_ != QStringLiteral("dev")) {
+            directories << QString::fromUtf8(G2C_INSTALLED_BACKEND_DIR);
+        }
         for (const QString &directory : directories) {
             const QFileInfo file(QDir(directory).filePath(filename));
             if (!file.isFile() || !file.isReadable()) { continue; }
@@ -391,6 +477,7 @@ private:
             }
         }
     }
+    QString mode_;
     QHash<QString, Gpt2CodexTerminalBackend *> providers_;
     std::vector<std::unique_ptr<QPluginLoader>> loaders_;
 };
@@ -1203,6 +1290,29 @@ QString queueTaskWithPatches(const QJsonObject &detail) {
     } else if (!attachments.isEmpty()) {
         attachments.prepend(QStringLiteral("Přílohy ověřené proti GitHubu"));
     }
+    const auto documentBlock = detail.value("document_block").toString();
+    if (!documentBlock.isEmpty()) {
+        attachments << QStringLiteral("Dokumenty blokovány · %1").arg(documentBlock);
+    }
+    for (const auto &value : detail.value("documents").toArray()) {
+        const auto doc = value.toObject();
+        attachments << QStringLiteral("Vstupní dokument · %1 · %2 B · SHA-256 %3")
+            .arg(doc.value("name").toString()).arg(doc.value("size").toInt()).arg(doc.value("sha256").toString());
+    }
+    const auto published = detail.value("artifact_publication").toObject();
+    const auto error = published.value("error").toString();
+    if (!error.isEmpty()) {
+        attachments << QStringLiteral("Výběr souborů k předání · %1").arg(error);
+    }
+    for (const auto &value : published.value("files").toArray()) {
+        const auto file = value.toObject();
+        QString ref = file.value("number").isDouble()
+            ? QStringLiteral("artifact:%1 · ").arg(file.value("number").toInt()) : QString();
+        attachments << QStringLiteral("Předání · %1%2 · %3 · %4 B · SHA-256 %5 · %6")
+            .arg(ref, file.value("name").toString(), file.value("type").toString())
+            .arg(file.value("size").toInt()).arg(file.value("sha256").toString(),
+                                                  file.value("diagnostic").toString());
+    }
     const auto task = detail.value("task").toString();
     return attachments.isEmpty() ? task : attachments.join(u'\n') + QStringLiteral("\n\n") + task;
 }
@@ -1662,6 +1772,16 @@ public:
         metadata_->setWordWrap(true);
         metadata_->setTextInteractionFlags(Qt::TextSelectableByMouse);
         rightLayout->addWidget(metadata_);
+        openIssue_ = new QPushButton(QStringLiteral("Otevřít Issue a přílohy"), right);
+        openIssue_->setEnabled(false);
+        rightLayout->addWidget(openIssue_, 0, Qt::AlignLeft);
+        connect(openIssue_, &QPushButton::clicked, this, [this] {
+            const QString url = verified_.value("issue_url").toString();
+            if (QRegularExpression(QStringLiteral("^https://github\\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/issues/[1-9][0-9]*$"))
+                    .match(url).hasMatch()) {
+                QDesktopServices::openUrl(QUrl(url));
+            }
+        });
         task_ = new QPlainTextEdit(right);
         task_->setObjectName(QStringLiteral("queueTaskBody"));
         task_->setReadOnly(true);
@@ -1808,6 +1928,11 @@ private:
     }
     void query(const QString &script, const QStringList &args,
                std::function<void(bool, const QByteArray &)> callback, const QByteArray &input = {}) {
+        if (!queueRuntimeCurrent(options_)) {
+            callback(false, {});
+            return;
+        }
+
         auto *proc = new QProcess(this);
         proc->setObjectName(QStringLiteral("queueMetadataQuery"));
         auto complete = std::make_shared<bool>(false);
@@ -1832,7 +1957,7 @@ private:
         QTimer::singleShot(timeout, proc, [proc] {
             if (proc->state() != QProcess::NotRunning) { proc->kill(); }
         });
-        QStringList argv{QStringLiteral("-B"), script};
+        QStringList argv{QStringLiteral("-E"), QStringLiteral("-s"), QStringLiteral("-B"), script};
         if (script == queueCli() && !options_.queueConfig.isEmpty()) {
             argv << QStringLiteral("--config") << options_.queueConfig;
         }
@@ -1937,9 +2062,12 @@ private:
                     QString info = QStringLiteral("Projekt: %1 · Stav: %2 · Režim: %3\nSHA-256: %4")
                         .arg(obj.value("project").toString(), obj.value("status").toString(),
                              obj.value("mode").toString(), obj.value("digest").toString());
+                    const QString backend = obj.value("approved_backend").toString(
+                        obj.value("default_backend").toString());
+                    if (!backend.isEmpty()) { info += QStringLiteral("\nBackend: %1").arg(backend); }
                     const auto block = obj.value("block").toObject();
                     if (!block.isEmpty()) {
-                        info += QStringLiteral("\nČeká na prostředí: %1 (%2)")
+                        info += QStringLiteral("\nDůvod čekání: %1 (%2)")
                             .arg(block.value("message").toString(), block.value("code").toString());
                     } else if (obj.value("review_state").toString() == QStringLiteral("claimed_unverified")) {
                         info += QStringLiteral("\nÚloha už byla převzata. Stav vykonávání vyžaduje ruční ověření; automatické Resume není dostupné.");
@@ -1960,7 +2088,9 @@ private:
         const bool open = verified_.value("remote_state").toString() == QStringLiteral("open");
         const bool pending = same && open && status == QStringLiteral("pending");
         const bool unclaimed = same && open && status == QStringLiteral("approved-project-screen");
-        const bool patchReady = verified_.value("patch_block").toString().isEmpty();
+        openIssue_->setEnabled(same && verified_.value("issue_url").isString());
+        const bool patchReady = verified_.value("patch_block").toString().isEmpty()
+            && verified_.value("document_block").toString().isEmpty();
         const bool allowed = op == QStringLiteral("approve") ? pending && patchReady
             : op == QStringLiteral("reject") ? pending : op == QStringLiteral("resume")
             ? unclaimed && patchReady && verified_.value("block").isObject()
@@ -1997,7 +2127,8 @@ private:
         if (!approval_->isChecked() || !confirm_->isEnabled()) { return; }
         const auto status = job.value("status").toString();
         if ((action == QStringLiteral("approve") || action == QStringLiteral("resume"))
-                && !job.value("patch_block").toString().isEmpty()) { return; }
+                && (!job.value("patch_block").toString().isEmpty()
+                    || !job.value("document_block").toString().isEmpty())) { return; }
         if ((action == QStringLiteral("approve") || action == QStringLiteral("reject"))
                 && status != QStringLiteral("pending")) { return; }
         if ((action == QStringLiteral("resume") || action == QStringLiteral("discard"))
@@ -2038,6 +2169,7 @@ private:
     QComboBox *filter_ = nullptr, *action_ = nullptr;
     QLabel *header_ = nullptr, *metadata_ = nullptr, *hint_ = nullptr;
     QPlainTextEdit *task_ = nullptr;
+    QPushButton *openIssue_ = nullptr;
     QCheckBox *approval_ = nullptr;
     QPushButton *confirm_ = nullptr;
     QJsonObject verified_;
@@ -2046,14 +2178,13 @@ private:
     bool busy_ = false, acting_ = false;
 };
 
-// Queue Codex runs via `codex exec --json`, not an interactive TUI.  This
-// project tab displays only sanitized event *categories* from the local queue
-// metadata API. It never attaches to screen, accesses raw output or starts work.
 class QueueActivityPage final : public QWidget {
     Q_OBJECT
 public:
-    explicit QueueActivityPage(int issue, QWidget *parent = nullptr)
-        : QWidget(parent), number_(issue) {
+    QueueActivityPage(int issue, const Options &options, BackendRegistry &backends,
+                     const QString &preference, QWidget *parent)
+        : QWidget(parent), number_(issue), options_(options), backends_(backends),
+          preference_(preference) {
         setObjectName(QStringLiteral("queueActivityPage"));
         auto *layout = new QVBoxLayout(this);
         header_ = new QLabel(this);
@@ -2065,26 +2196,71 @@ public:
         state_->setWordWrap(true);
         state_->setTextFormat(Qt::PlainText);
         layout->addWidget(state_);
-        followLog_ = new QPushButton(QStringLiteral("Follow log"), this);
+        mode_ = new QComboBox(this);
+        mode_->setObjectName(QStringLiteral("queueActivityMode"));
+        mode_->addItems({QStringLiteral("Text log"), QStringLiteral("Console")});
+        layout->addWidget(mode_, 0, Qt::AlignLeft);
+        views_ = new QStackedWidget(this);
+        layout->addWidget(views_, 1);
+        auto *textPage = new QWidget(views_);
+        auto *textLayout = new QVBoxLayout(textPage);
+        textLayout->setContentsMargins(0, 0, 0, 0);
+        views_->addWidget(textPage);
+        followLog_ = new QPushButton(QStringLiteral("Follow log"), textPage);
         followLog_->setObjectName(QStringLiteral("queueActivityFollowLog"));
         followLog_->setCheckable(true);
         followLog_->setChecked(true);
         followLog_->setToolTip(QStringLiteral("Při aktualizaci posouvá výpis na nejnovější události."));
-        layout->addWidget(followLog_, 0, Qt::AlignLeft);
-        events_ = new QPlainTextEdit(this);
+        textLayout->addWidget(followLog_, 0, Qt::AlignLeft);
+        events_ = new QPlainTextEdit(textPage);
         events_->setObjectName(QStringLiteral("queueActivityEvents"));
         events_->setReadOnly(true);
         events_->setPlaceholderText(QStringLiteral("Čekám na první události Codexu…"));
-        layout->addWidget(events_, 1);
+        textLayout->addWidget(events_, 1);
         connect(followLog_, &QPushButton::toggled, this, [this](bool checked) {
             if (checked) {
                 auto *scroll = events_->verticalScrollBar();
                 scroll->setValue(scroll->maximum());
             }
         });
-        auto *note = new QLabel(QStringLiteral("Pouze typy událostí. Příkazy, výstupy, prompty a obsah souborů se nezobrazují."), this);
+        auto *note = new QLabel(QStringLiteral("Pouze typy událostí. Příkazy, výstupy, prompty a obsah souborů se nezobrazují."), textPage);
         note->setWordWrap(true);
-        layout->addWidget(note);
+        textLayout->addWidget(note);
+        consolePage_ = new QWidget(views_);
+        consoleLayout_ = new QVBoxLayout(consolePage_);
+        consoleLayout_->setContentsMargins(0, 0, 0, 0);
+        consoleHint_ = new QLabel(consolePage_);
+        consoleHint_->setObjectName(QStringLiteral("queueConsoleHint"));
+        consoleHint_->setWordWrap(true);
+        consoleHint_->setTextFormat(Qt::PlainText);
+        consoleLayout_->addWidget(consoleHint_);
+        views_->addWidget(consolePage_);
+        connect(mode_, &QComboBox::currentIndexChanged, this, [this](int index) {
+            auto *scroll = events_->verticalScrollBar();
+            if (index == 1) { textPosition_ = scroll->value(); }
+            views_->setCurrentIndex(index);
+            if (index == 1) {
+                openConsole();
+            } else {
+                scroll->setValue(followLog_->isChecked() ? scroll->maximum() : textPosition_);
+                if (!targetReady_) { closeConsole(); }
+            }
+        });
+        qApp->installEventFilter(this);
+        new PasteShortcutFilter(this, [this](QWidget *target) {
+            return interactive_ && containsTerminal(target);
+        }, [this] {
+            QMetaObject::invokeMethod(terminal_, "pasteClipboardText", Qt::DirectConnection);
+        });
+    }
+
+    ~QueueActivityPage() override { closeConsole(); }
+
+    void setTerminalPreference(const QString &preference) {
+        if (preference_ == preference) { return; }
+        preference_ = preference;
+        closeConsole();
+        if (mode_->currentIndex() == 1) { openConsole(); }
     }
     int number() const { return number_; }
     QString project() const { return project_; }
@@ -2096,10 +2272,25 @@ public:
         header_->setText(QStringLiteral("#%1 · %2\nProjekt: %3")
             .arg(number_).arg(title_, project_));
         const QString phase = obj.value("phase").toString("unverified");
+        interactive_ = obj.value("backend").toString() == QStringLiteral("screen")
+            && phase == QStringLiteral("tui_starting") && obj.value("runtime_verified").toBool();
+        const QString key = obj.value("console_key").toString();
+        const bool screenReady = obj.value("runtime_verified").toBool()
+            && (interactive_ || phase == QStringLiteral("issue_accepted")
+                || phase == QStringLiteral("exec_starting") || phase == QStringLiteral("turn_running"));
+        const bool ready = screenReady || key.endsWith(QStringLiteral(":exec"));
+        if (key != consoleKey_ || (ready && !targetReady_)) {
+            closeConsole();
+            consoleKey_ = key;
+            targetReady_ = ready;
+            if (mode_->currentIndex() == 1) { openConsole(); }
+        }
+        targetReady_ = ready;
         const QHash<QString, QString> phaseNames{
             {QStringLiteral("claim_pending"), QStringLiteral("Příprava spuštění")},
             {QStringLiteral("issue_accepted"), QStringLiteral("Úloha převzata")},
             {QStringLiteral("exec_starting"), QStringLiteral("Spouštění Codexu")},
+            {QStringLiteral("exec_output"), QStringLiteral("Dostupný místní výstup exec")},
             {QStringLiteral("turn_running"), QStringLiteral("Codex zpracovává úlohu")},
             {QStringLiteral("turn_finished"), QStringLiteral("Zpracování skončilo")},
             {QStringLiteral("unverified"), QStringLiteral("Stav nelze ověřit")},
@@ -2119,22 +2310,137 @@ public:
             auto *scroll = events_->verticalScrollBar();
             const int previousPosition = scroll->value();
             events_->setPlainText(content);
-            scroll->setValue(followLog_->isChecked() ? scroll->maximum() : previousPosition);
+            if (views_->currentIndex() == 0) {
+                scroll->setValue(followLog_->isChecked() ? scroll->maximum() : previousPosition);
+            }
         }
     }
+protected:
+    bool eventFilter(QObject *target, QEvent *event) override {
+        auto *widget = qobject_cast<QWidget *>(target);
+        if (!interactive_ && containsTerminal(widget)) {
+            switch (event->type()) {
+            case QEvent::ShortcutOverride:
+                event->accept();
+                return true;
+            case QEvent::KeyPress:
+            case QEvent::KeyRelease:
+            case QEvent::InputMethod:
+            case QEvent::ContextMenu:
+            case QEvent::DragEnter:
+            case QEvent::Drop:
+                return true;
+            case QEvent::MouseButtonPress:
+            case QEvent::MouseButtonRelease:
+            case QEvent::MouseButtonDblClick:
+                return static_cast<QMouseEvent *>(event)->button() == Qt::MiddleButton;
+            default:
+                break;
+            }
+        }
+        return QWidget::eventFilter(target, event);
+    }
+
+private Q_SLOTS:
+    void consoleFinished() {
+        auto *finished = terminal_;
+        terminal_ = nullptr;
+        if (finished) { finished->deleteLater(); }
+        consoleHint_->setText(QStringLiteral("Připojení ke konzoli skončilo. Přepnutím na Text log zůstane výpis dostupný."));
+        consoleHint_->show();
+    }
+
 private:
-    int number_;
-    QString project_, title_;
-    QLabel *header_ = nullptr, *state_ = nullptr;
+    bool containsTerminal(QWidget *widget) const {
+        return terminal_ && widget && (widget == terminal_ || terminal_->isAncestorOf(widget));
+    }
+
+    void closeConsole() {
+        auto *previous = terminal_;
+        terminal_ = nullptr;
+        if (previous) {
+            disconnect(previous, nullptr, this, nullptr);
+            delete previous;
+        }
+    }
+
+    void openConsole() {
+        if (terminal_) { return; }
+        const QString python = QStandardPaths::findExecutable(QStringLiteral("python3"));
+        const QString script = QFileInfo(options_.queueHelper).dir()
+            .filePath(QStringLiteral("gpt2codex-github-queue.py"));
+        if (python.isEmpty() || !QFileInfo(script).isFile() || !queueRuntimeCurrent(options_)) {
+            consoleHint_->setText(QStringLiteral("Místní Queue helper nebo jeho runtime není dostupný."));
+            consoleHint_->show();
+            return;
+        }
+        QStringList args{QStringLiteral("-E"), QStringLiteral("-s"), QStringLiteral("-B"), script};
+        if (!options_.queueConfig.isEmpty()) { args << QStringLiteral("--config") << options_.queueConfig; }
+        if (!options_.queueRepoRoot.isEmpty()) { args << QStringLiteral("--repo-root") << options_.queueRepoRoot; }
+        args << QStringLiteral("gui-console") << QString::number(number_);
+        if (!consoleKey_.isEmpty()) { args << QStringLiteral("--key") << consoleKey_; }
+        Gpt2CodexTerminalBackend *provider = nullptr;
+        terminal_ = backends_.create(preference_, consolePage_, python, args, QDir::homePath(), provider);
+        if (!terminal_ || !provider) {
+            consoleHint_->setText(QStringLiteral("Vybraný terminálový backend není dostupný."));
+            consoleHint_->show();
+            return;
+        }
+        terminal_->setProperty(g2c::queueScrollbackProperty, true);
+        consoleHint_->hide();
+        consoleLayout_->addWidget(terminal_, 1);
+        connect(terminal_, SIGNAL(terminalFinished()), this, SLOT(consoleFinished()));
+        provider->start(terminal_);
+    }
+
+    int number_, textPosition_ = 0;
+    Options options_;
+    BackendRegistry &backends_;
+    QString preference_, project_, title_, consoleKey_;
+    QLabel *header_ = nullptr, *state_ = nullptr, *consoleHint_ = nullptr;
     QPushButton *followLog_ = nullptr;
     QPlainTextEdit *events_ = nullptr;
+    QComboBox *mode_ = nullptr;
+    QStackedWidget *views_ = nullptr;
+    QWidget *consolePage_ = nullptr, *terminal_ = nullptr;
+    QVBoxLayout *consoleLayout_ = nullptr;
+    bool interactive_ = false, targetReady_ = false;
 };
+
+QString queueRuntimeLabel(const QJsonObject &data) {
+    const auto running = data.value("running").toObject();
+    const auto active = running.value("runtime").toObject();
+    const auto available = data.value("available").toObject();
+    const QString selected = data.value("selected").toString();
+    const QString mode = active.value("mode").toString(running.isEmpty() ? QStringLiteral("neověřen") : QStringLiteral("legacy"));
+    QString label = QStringLiteral("Běží %1 · zvoleno %2").arg(mode.toUpper(), selected.toUpper());
+    const auto paths = active.isEmpty() ? running.value("legacy_paths").toObject() : active;
+    if (!paths.isEmpty()) {
+        label += QStringLiteral("\nBridge %1 · Python %2 · GUI %3")
+            .arg(paths.value("bridge_cli").toString(), paths.value("queue_dir").toString(), paths.value("gui").toString(QStringLiteral("neurčeno")));
+    }
+    if (mode == selected && !active.isEmpty() && available.value(selected).toObject() != active) {
+        label += QStringLiteral(" · načtená sada se liší od konfigurace");
+    }
+    if (running.isEmpty()) {
+        label += QStringLiteral(" · stav služby %1").arg(data.value("service").toString());
+    }
+    return label;
+}
+
+bool queueRuntimeSwitchAvailable(const QJsonObject &data, const QString &target) {
+    const auto running = data.value("running").toObject();
+    const auto active = running.value("runtime").toObject();
+    const auto paths = data.value("available").toObject().value(target).toObject();
+    return !paths.isEmpty() && !paths.contains("error") && running.value("launcher").toBool()
+        && (data.value("selected").toString() != target || paths != active);
+}
 
 class MainWindow final : public QMainWindow {
 public:
     explicit MainWindow(Options options, Gpt2CodexTerminalBackend *testBackend = nullptr,
                         g2cattention::AttentionSource *source = nullptr)
-        : options_(std::move(options)), backends_(testBackend),
+        : options_(std::move(options)), backends_(testBackend, options_.runtimeMode),
           markerAttention_(options_.queueOnly ? QString() : qEnvironmentVariable("XDG_RUNTIME_DIR")),
           attentionSource_(source ? source : &markerAttention_) {
         attentionClock_.start();
@@ -2294,6 +2600,7 @@ public:
             true
 #endif
         );
+        setupRuntimeControls();
         tabs_->addTab(workerPage_, QIcon::fromTheme("system-run"), QStringLiteral("Queue Worker"));
         tabs_->tabBar()->setTabButton(0, QTabBar::LeftSide, nullptr);
         tabs_->tabBar()->setTabButton(0, QTabBar::RightSide, nullptr);
@@ -2354,6 +2661,7 @@ protected:
         }
     }
     void closeEvent(QCloseEvent *event) override {
+        if (runtimeSwitching_) { event->ignore(); return; }
         if (!exiting_ && trayAvailable_) {
             hide();
             event->ignore();
@@ -2363,6 +2671,96 @@ protected:
     }
 
 private:
+    void setupRuntimeControls() {
+        auto *row = new QHBoxLayout;
+        runtimeLabel_ = new QLabel(QStringLiteral("Runtime Workeru se ověřuje."), workerPage_);
+        runtimeLabel_->setObjectName(QStringLiteral("queueRuntimeStatus"));
+        runtimeLabel_->setTextFormat(Qt::PlainText);
+        runtimeLabel_->setWordWrap(true);
+        row->addWidget(runtimeLabel_, 1);
+        for (const QString &mode : {QStringLiteral("prod"), QStringLiteral("dev")}) {
+            auto *button = new QPushButton(mode.toUpper(), workerPage_);
+            button->setEnabled(false);
+            button->setObjectName(mode + QStringLiteral("RuntimeButton"));
+            runtimeButtons_.insert(mode, button);
+            row->addWidget(button);
+            connect(button, &QPushButton::clicked, this, [this, mode] {
+                queryRuntime(mode);
+            });
+        }
+        static_cast<QVBoxLayout *>(workerPage_->layout())->insertLayout(1, row);
+#ifndef G2C_GUI_TEST
+        connect(&runtimeTimer_, &QTimer::timeout, this, [this] { queryRuntime({}); });
+        runtimeTimer_.start(8000);
+        QTimer::singleShot(0, this, [this] { queryRuntime({}); });
+#endif
+    }
+
+    void queryRuntime(const QString &mode) {
+        if (runtimeQuery_ || options_.queueHelper.isEmpty() || options_.queueRepoRoot.isEmpty()) { return; }
+        const QString python = QStandardPaths::findExecutable(QStringLiteral("python3"));
+        if (python.isEmpty()) { return; }
+        const QString script = QFileInfo(options_.queueHelper).dir().filePath("gpt2codex-github-queue.py");
+        QStringList args{"-E", "-s", "-B", script, "--config", options_.queueConfig,
+                         "--repo-root", options_.queueRepoRoot};
+        if (mode.isEmpty()) {
+            args << "runtime-status";
+        } else {
+            args << "runtime-switch" << mode << "--revision" << runtimeRevision_;
+            runtimeSwitching_ = true;
+            runtimeLabel_->setText(QStringLiteral("Probíhá přepnutí runtime Workeru."));
+            for (auto *button : runtimeButtons_) { button->setEnabled(false); }
+        }
+        auto *proc = new QProcess(this);
+        runtimeQuery_ = proc;
+        connect(proc, qOverload<int, QProcess::ExitStatus>(&QProcess::finished), this,
+            [this, proc, mode, python](int code, QProcess::ExitStatus status) {
+                runtimeQuery_ = nullptr;
+                runtimeSwitching_ = false;
+                const auto data = QJsonDocument::fromJson(proc->readAllStandardOutput()).object();
+                const QString diagnostic = QString::fromUtf8(proc->readAllStandardError()).trimmed();
+                proc->deleteLater();
+                if (code != 0 || status != QProcess::NormalExit || data.isEmpty()) {
+                    runtimeLabel_->setText(diagnostic.isEmpty() ? QStringLiteral("Stav runtime nelze ověřit.") : diagnostic);
+                    if (!mode.isEmpty()) {
+                        QMessageBox::warning(this, QStringLiteral("Přepnutí runtime"), runtimeLabel_->text());
+                    }
+                    return;
+                }
+                applyRuntimeStatus(data);
+                if (!mode.isEmpty() && data.value("selected").toString() == mode) {
+                    const QString launcher = QFileInfo(options_.queueHelper).dir().filePath("gpt2codex_queue_runtime.py");
+                    QStringList guiArgs{"-E", "-s", "-B", launcher, "--config", options_.queueConfig,
+                                        "--repo-root", options_.queueRepoRoot, "gui"};
+                    if (options_.queueOnly) { guiArgs << "--queue-only"; }
+                    if (QProcess::startDetached(python, guiArgs)) {
+                        quitGui();
+                    } else {
+                        runtimeLabel_->setText(QStringLiteral("Worker byl přepnut. Otevři GUI přes spouštěč runtime."));
+                    }
+                }
+            });
+        connect(proc, &QProcess::errorOccurred, this, [this, proc](QProcess::ProcessError error) {
+            if (error == QProcess::FailedToStart) {
+                runtimeQuery_ = nullptr;
+                runtimeSwitching_ = false;
+                runtimeLabel_->setText(QStringLiteral("Spouštěč runtime není dostupný."));
+                proc->deleteLater();
+            }
+        });
+        proc->start(python, args);
+    }
+
+    void applyRuntimeStatus(const QJsonObject &data) {
+        runtimeRevision_ = data.value("revision").toString();
+        runtimeLabel_->setText(queueRuntimeLabel(data));
+        for (auto it = runtimeButtons_.cbegin(); it != runtimeButtons_.cend(); ++it) {
+            const auto paths = data.value("available").toObject().value(it.key()).toObject();
+            it.value()->setEnabled(queueRuntimeSwitchAvailable(data, it.key()));
+            it.value()->setToolTip(paths.value("error").toString());
+        }
+    }
+
     void removeQueueActivityPage(int number) {
         auto *page = queueActivityPages_.take(number);
         if (!page) { return; }
@@ -2382,7 +2780,9 @@ private:
             const int number = obj.value("number").toInt(-1);
             const QString project = obj.value("project").toString();
             if (number <= 0 || !QRegularExpression(QStringLiteral("^[a-zA-Z0-9_-]{1,64}$"))
-                    .match(project).hasMatch() || obj.value("queue_status").toString() != QStringLiteral("running")
+                    .match(project).hasMatch() || (obj.value("queue_status").toString() != QStringLiteral("running")
+                    && !(obj.value("queue_status").toString() == QStringLiteral("done")
+                         && obj.value("backend").toString() == QStringLiteral("screen")))
                 || visible.contains(number)) { return; }
             visible.insert(number);
             rows.append(obj);
@@ -2396,7 +2796,7 @@ private:
             if (hiddenQueueActivity_.contains(number)) { continue; }
             auto *page = queueActivityPages_.value(number, nullptr);
             if (!page) {
-                page = new QueueActivityPage(number, tabs_);
+                page = new QueueActivityPage(number, options_, backends_, backendPreference_, tabs_);
                 queueActivityPages_.insert(number, page);
                 const int queueIndex = tabs_->indexOf(queuePage_);
                 const int index = tabs_->insertTab(queueIndex < 0 ? tabs_->count() : queueIndex,
@@ -2413,7 +2813,7 @@ private:
     }
 
     void refreshQueueActivity() {
-        if (queueActivityQuery_ || options_.queueHelper.isEmpty()
+        if (queueActivityQuery_ || !queueRuntimeCurrent(options_) || options_.queueHelper.isEmpty()
             || !options_.queueRootError.isEmpty()) { return; }
         const QString python = QStandardPaths::findExecutable(QStringLiteral("python3"));
         const QString script = QFileInfo(options_.queueHelper).dir()
@@ -2437,7 +2837,7 @@ private:
             queueActivityQuery_ = nullptr;
             proc->deleteLater();
         });
-        QStringList args{QStringLiteral("-B"), script};
+        QStringList args{QStringLiteral("-E"), QStringLiteral("-s"), QStringLiteral("-B"), script};
         if (!options_.queueConfig.isEmpty()) {
             args << QStringLiteral("--config") << options_.queueConfig;
         }
@@ -2569,6 +2969,9 @@ private:
                 old->deleteLater();
             }
             backendPreference_ = newBackend;
+            for (auto *page : std::as_const(queueActivityPages_)) {
+                page->setTerminalPreference(newBackend);
+            }
             for (auto *widget : pages_) {
                 static_cast<SessionPage *>(widget)->prepareBackendChange(newBackend);
             }
@@ -2611,6 +3014,7 @@ private:
     }
 
     void refreshSessions() {
+        if (!queueRuntimeCurrent(options_)) { return; }
         refreshProjectRoots();
         if (query_) { return; }
         QSet<QString> allowed;
@@ -2720,12 +3124,19 @@ private:
     }
 
     void quitGui() {
+        if (runtimeSwitching_) { return; }
         exiting_ = true;
         if (tray_) { tray_->hide(); }
         close(); // Terminal attachments exit; screen/Codex processes are independent.
         qApp->quit();
     }
 
+    QLabel *runtimeLabel_ = nullptr;
+    QHash<QString, QPushButton *> runtimeButtons_;
+    QProcess *runtimeQuery_ = nullptr;
+    bool runtimeSwitching_ = false;
+    QTimer runtimeTimer_;
+    QString runtimeRevision_;
     Options options_;
     BackendRegistry backends_;
     QString backendPreference_ = readBackendPreference();

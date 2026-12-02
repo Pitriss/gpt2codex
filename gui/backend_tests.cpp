@@ -1,4 +1,5 @@
 #include "backend_interface.h"
+#include "queue_scrollback.h"
 #include "paste_shortcut_filter.h"
 #include "terminal_theme.h"
 #include <QtTest/QtTest>
@@ -188,6 +189,34 @@ class BackendTests final : public QObject {
             QVERIFY(legacy.startsWith("\033[M"));
             QCOMPARE(legacy.size(), 6);
             QVERIFY(feed("\033[?1000l\033[?1002l\033[?1003l"));
+            view->setProperty(g2c::queueScrollbackProperty, true);
+            QByteArray history;
+            for (int line = 0; line < 100; ++line) { history += "fixture scrollback\r\n"; }
+            QVERIFY(feed(history));
+            auto *scroll = display->findChild<QScrollBar *>();
+            QVERIFY(scroll);
+            QTRY_VERIFY(scroll->maximum() > scroll->minimum());
+            auto wheel = [&](int delta) {
+                const QPointF pos(100, 50);
+                QWheelEvent event(pos, display->mapToGlobal(pos.toPoint()), {}, {0, delta},
+                                  Qt::NoButton, Qt::NoModifier, Qt::NoScrollPhase, false);
+                QCoreApplication::sendEvent(display, &event);
+                QTest::qWait(10);
+                if (name == "konsole") { return terminalInput(slave.fd); }
+                const auto bytes = mouseBytes_;
+                mouseBytes_.clear();
+                return bytes;
+            };
+            const auto bottom = scroll->maximum();
+            QCOMPARE(scroll->value(), bottom);
+            QVERIFY(feed("\033[?1003h\033[?1006h"));
+            QVERIFY(wheel(120).isEmpty());
+            QVERIFY(scroll->value() < bottom);
+            QVERIFY(wheel(-120).isEmpty());
+            QCOMPARE(scroll->value(), bottom);
+            QVERIFY(feed("\033[?1049h\033[?1007h"));
+            QVERIFY(wheel(120).isEmpty());
+            QVERIFY(wheel(-120).isEmpty());
             view.reset();
             QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
         }

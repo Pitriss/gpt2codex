@@ -107,8 +107,10 @@ class QueueParallelTests(unittest.TestCase):
         self.assertEqual(self.q.parallel_capacity({}), 2)
         with self.assertRaises(self.q.QueueError):
             self.q.parallel_capacity({'project_parallel_capacity': True})
-        with self.assertRaises(self.q.QueueError):
-            self.q.parallel_capacity({'project_parallel_capacity': 5})
+        self.assertEqual(self.q.parallel_capacity({'project_parallel_capacity': 5}), 5)
+        for value in (0, -1, 1.5, '5'):
+            with self.assertRaises(self.q.QueueError):
+                self.q.parallel_capacity({'project_parallel_capacity': value})
 
     def test_parallel_roots_must_not_overlap(self):
         self.q.validate_parallel_roots(self.cfg)
@@ -207,6 +209,80 @@ class QueueParallelTests(unittest.TestCase):
         self.assertEqual(self.store.data['jobs']['7']['status'], 'done')
         self.assertEqual(self.store.data['jobs']['8']['status'], 'done')
         self.assertEqual(self.api.close.call_count, 2)
+
+    def test_configured_capacity_refills_and_existing_claim_consumes_slot(self):
+        for capacity in (1, 3, 6):
+            with self.subTest(capacity=capacity):
+                self.store.data['jobs'].clear()
+                self.cfg['project_parallel_capacity'] = capacity
+                self.approve_item(1, 'occupied', status='unknown')
+                for number in range(2, capacity + 4):
+                    self.approve_item(number, 'alpha' if number < 4 else f'p{number}')
+                tickets = {number: threading.Event() for number in range(2, capacity + 4)}
+                started = {number: threading.Event() for number in tickets}
+                inflight = {}
+
+                def run(_api, store, cfg, number, backend):
+                    with store.lock():
+                        state = store.load()
+                        job = state['jobs'][str(number)]
+                        self.q.check_claim_order(state, number, job['project'], backend, cfg)
+                        job['status'] = 'running'
+                        store.save(state)
+                    started[number].set()
+                    self.assertTrue(tickets[number].wait(5))
+                    with store.lock():
+                        state = store.load()
+                        state['jobs'][str(number)]['status'] = 'done'
+                        store.save(state)
+
+                with mock.patch.object(self.q, 'run_one', side_effect=run), \
+                        ThreadPoolExecutor(max_workers=capacity) as pool:
+                    def dispatch():
+                        self.q.run_approved(self.api, self.store, self.cfg, pool=pool, inflight=inflight)
+                    try:
+                        dispatch()
+                        self.assertEqual(len(inflight), capacity - 1)
+                        for number, _ in inflight.values():
+                            self.assertTrue(started[number].wait(2))
+                        self.assertFalse(started[3].is_set())
+                        with self.store.lock():
+                            self.store.data['jobs']['1']['status'] = 'done'
+                        dispatch()
+                        self.assertEqual(len(inflight), capacity)
+                        for number, _ in inflight.values():
+                            self.assertTrue(started[number].wait(2))
+                        dispatch()
+                        self.assertEqual(len(inflight), capacity)
+                        self.assertFalse(started[3].is_set())
+                        number, first = inflight['alpha']
+                        self.assertEqual(number, 2)
+                        tickets[2].set()
+                        first.result(2)
+                        dispatch()
+                        self.assertEqual(len(inflight), capacity)
+                        self.assertTrue(started[3].wait(2))
+                    finally:
+                        for ticket in tickets.values():
+                            ticket.set()
+
+    def test_watch_gives_other_projects_a_turn_after_preflight_refusal(self):
+        for parallel in (False, True):
+            with self.subTest(parallel=parallel):
+                self.cfg.update(project_parallel_canary=parallel, project_parallel_capacity=1)
+                self.store.data['jobs'].clear()
+                self.approve_item(7, 'alpha')
+                self.approve_item(8, 'alpha')
+                self.approve_item(9, 'beta')
+                inflight, attempted = {}, set()
+                run = mock.Mock(side_effect=self.q.QueueError('Test preflight refusal'))
+                with mock.patch.object(self.q, 'run_one', run), ThreadPoolExecutor(max_workers=1) as pool:
+                    for _ in range(2):
+                        self.q.run_approved(self.api, self.store, self.cfg, pool=pool,
+                                            inflight=inflight, attempted=attempted)
+                        number, future = next(iter(inflight.values()))
+                        future.result(2)
+                self.assertEqual([call.args[3] for call in run.call_args_list], [7, 9])
 
     def test_one_shot_drains_capacity_overflow_and_project_fifo(self):
         self.approve_item(7, 'alpha')

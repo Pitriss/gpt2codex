@@ -4,6 +4,7 @@
 Uses no GitHub, Codex, screen, state outside temporary directories or network.
 """
 import contextlib
+import errno
 import importlib.util
 import io
 import json
@@ -371,6 +372,51 @@ class CanaryTests(unittest.TestCase):
              mock.patch.object(project, 'windows', side_effect=[['1:g2c-anchor', '2:q27-abc'],
                                                                   ['1:g2c-anchor']]):
             self.assertEqual(project.wait_turn(slot, view, anchor, 'q27-abc')['exit_code'], 0)
+
+    def test_long_turn_survives_observation_loss_before_and_after_result(self):
+        slot = self.root / 'slot'
+        slot.mkdir()
+        view = {'pid': 123, 'project': 'gpt2codex', 'root': self.root}
+        anchor = {'number': 0, 'pid': 456, 'generation': {'ticks': 789}}
+        result = {'phase': 'turn_finished', 'exit_code': 0}
+        clock = [0]
+
+        def wait(_):
+            clock[0] += 150
+            if clock[0] == 300:
+                slots.write(slot / 'result.json', result)
+
+        def inventory(_):
+            if clock[0] < 301:
+                raise project.ScreenQueryUnavailable('simulated unavailable query')
+            return ['0:g2c-anchor']
+
+        def pause(seconds):
+            if clock[0] < 300:
+                wait(seconds)
+            else:
+                clock[0] += seconds * 20
+
+        stderr = io.StringIO()
+        with mock.patch.object(project.time, 'monotonic', side_effect=lambda: clock[0]), \
+                mock.patch.object(project.time, 'sleep', side_effect=pause), \
+                mock.patch.object(project, 'session', side_effect=[
+                    ConnectionRefusedError(errno.ECONNREFUSED, 'fixture'), view]), \
+                mock.patch.object(project, 'windows', side_effect=inventory), \
+                mock.patch.object(project, '_children', return_value=[456]), \
+                mock.patch.object(slots, 'generation', return_value=anchor['generation']), \
+                contextlib.redirect_stderr(stderr):
+            self.assertEqual(project.wait_turn(slot, view, anchor, 'q27-abc'), result)
+        self.assertIn('ECONNREFUSED', stderr.getvalue())
+        self.assertIn('ScreenQueryUnavailable', stderr.getvalue())
+
+    def test_wait_refuses_a_verified_identity_change(self):
+        view = {'pid': 123, 'project': 'gpt2codex', 'root': self.root}
+        with mock.patch.object(project, 'session', return_value={**view, 'pid': 999}), \
+                mock.patch.object(project.time, 'sleep') as sleep:
+            with self.assertRaisesRegex(project.ProjectScreenError, 'server/socket changed'):
+                project.wait_turn(self.root, view, {}, 'q27-abc')
+        sleep.assert_not_called()
 
 
 if __name__ == '__main__':

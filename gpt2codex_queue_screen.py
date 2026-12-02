@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
-"""Opt-in queue task slots. Never queries or controls the project mux registry."""
+"""Queue task runners and verified local GNU screen attachment."""
 import argparse
+import codecs
 import contextlib
 import importlib.util
 import json
@@ -12,10 +13,11 @@ import socket
 import stat
 import subprocess
 import sys
+import threading
 import time
 import uuid
 
-from gpt2codex_queue_dispatch import DispatchError, require_legacy_launch_allowed
+from gpt2codex_queue_dispatch import require_legacy_launch_allowed
 from gpt2codex_queue_codex import codex_options
 from gpt2codex_queue_patches import verify_installed
 
@@ -130,8 +132,16 @@ def prepare_slot(store, item, codex, cwd, prompt, backend='screen'):
             'prompt': str(prompt_path.resolve()), 'name': 'g2c' + slot.name}
     if backend == 'project-screen':
         spec['project_validation'] = item.get('_project_validation')
+        spec['console_window_binding'] = 1
+    else:
+        spec['legacy_window_title'] = slot.name
     if '_approved_project_root' in item:
         spec['approved_project_root'] = item['_approved_project_root']
+    if item.get('_launch_runtime'):
+        spec['runtime'] = item['_launch_runtime']
+    if item.get('documents'):
+        spec['documents'] = item['documents']
+        spec['document_binding'] = item['_document_binding']
     if '_workspace_binding' in item:
         spec['workspace_binding'] = item['_workspace_binding']
     if item.get('_preapproved') is True:
@@ -156,6 +166,8 @@ def prepare_slot(store, item, codex, cwd, prompt, backend='screen'):
         job = state['jobs'][str(item['number'])]
         if job['status'] != 'running' or job['digest'] != item['digest'] or job.get('screen_slot'):
             raise RuntimeError('Slot claim mismatch; no launch')
+        if job.get('documents') != spec.get('documents'):
+            raise RuntimeError('Slot document identity mismatch; no launch')
         if job.get('patches') != spec.get('patches'):
             raise RuntimeError('Slot patch identity mismatch; no launch')
         if ('preapproval' in job) != (spec.get('approval_origin') == 'preapproved'):
@@ -186,8 +198,8 @@ def launch(store, item, codex, cwd, prompt, env=None):
     with (slot / 'screen.log').open('xb') as log:
         os.chmod(slot / 'screen.log', 0o600)
         try:
-            proc = subprocess.Popen(['screen', '-D', '-m', '-c', '/dev/null', '-S', spec['name'],
-                                     sys.executable, str(Path(__file__).resolve()),
+            proc = subprocess.Popen(['screen', '-D', '-m', '-c', '/dev/null', '-S', spec['name'], '-t', slot.name,
+                                     sys.executable, "-E", "-s", "-B", str(Path(__file__).resolve()),
                                      '--repo-root', str(store.log_dir.parent.parent),
                                      'runner', slot.name], env=env, cwd=cwd,
                                     stdin=subprocess.DEVNULL, stdout=log, stderr=log,
@@ -199,15 +211,21 @@ def launch(store, item, codex, cwd, prompt, env=None):
             raise RuntimeError('Cannot create new screen; claim consumed, no retry') from None
     # -D -m does not fork: recorded PID is this NEW server, never a discovered slot.
     for _ in range(100):
-        sockets = list((slot / 's').iterdir())
-        if sockets:
-            full_id = f"{proc.pid}.{spec['name']}"
+        # A short turn can finish before the parent observes a live socket.
+        if (slot / 'result.json').is_file():
+            return slot
+        full_id = f"{proc.pid}.{spec['name']}"
+        try:
             st = (slot / 's' / full_id).lstat()
             write(slot / 'identity.json', {**generation(proc.pid), 'full_id': full_id,
                                            'socket': [st.st_dev, st.st_ino]})
             identity(slot)
             return slot
+        except FileNotFoundError:
+            pass
         if proc.poll() is not None:
+            if (slot / 'result.json').is_file():
+                return slot
             write(slot / 'launch-error.json', {'screen_exit_code': proc.returncode, 'retry': False})
             write(slot / 'phase.json', {'phase': 'launch_failed', 'thread_id': None,
                                        'turns_started': 0, 'turns_completed': 0})
@@ -321,6 +339,78 @@ def resume_arguments(spec, thread_id):
     return [spec['codex'], 'resume', *slot_options(spec, resume=True), thread_id]
 
 
+def console_text(text):
+    """Output from tools is data, including any terminal escape sequences."""
+    return ''.join(char for char in text if char in '\n\t'
+                   or (ord(char) >= 32 and not 127 <= ord(char) <= 159))
+
+
+def console_event(event):
+    kind = event.get('type')
+    item = event.get('item', {})
+    if not isinstance(item, dict):
+        return ''
+    item_type = item.get('type')
+    if kind == 'item.started' and item_type == 'command_execution':
+        return '$ ' + str(item.get('command', ''))
+    if kind == 'item.completed':
+        if item_type in ('agent_message', 'reasoning'):
+            return str(item.get('text', ''))
+        if item_type == 'command_execution':
+            output = str(item.get('aggregated_output', '')).rstrip()
+            exit_code = item.get('exit_code')
+            return output + (f'\n[exit {exit_code}]' if type(exit_code) is int else '')
+        if item_type == 'mcp_tool_call':
+            return f"{item.get('server', '')}/{item.get('tool', '')} · {item.get('status', '')}"
+        if item_type == 'error':
+            return str(item.get('message', ''))
+    if kind in ('error', 'turn.failed'):
+        error = event.get('error')
+        return str(error.get('message', '') if isinstance(error, dict) else event.get('message', ''))
+    return ''
+
+
+def show_console(text, *, newline=True):
+    try:
+        print(console_text(text), end='\n' if newline else '', flush=True)
+    except OSError:
+        # The structured output and completion checks are independent of PTY display.
+        pass
+
+
+def stream_console(source, decoder):
+    data = source.read(16384)
+    if data:
+        show_console(decoder.decode(data), newline=False)
+    return bool(data)
+
+
+@contextlib.contextmanager
+def mirror_stderr(path):
+    if not sys.stdout.isatty():
+        yield
+        return
+    done = threading.Event()
+
+    def tail():
+        with private(path).open('rb') as source:
+            decoder = codecs.getincrementaldecoder('utf-8')(errors='replace')
+            while not done.is_set():
+                if not stream_console(source, decoder):
+                    done.wait(0.1)
+            while stream_console(source, decoder):
+                pass
+            show_console(decoder.decode(b'', final=True), newline=False)
+
+    thread = threading.Thread(target=tail, daemon=True)
+    thread.start()
+    try:
+        yield
+    finally:
+        done.set()
+        thread.join(timeout=1)
+
+
 def runner(slot):
     from gpt2codex_queue_project import WorkspaceStorageError
     from gpt2codex_queue_rules import RulesError, launch_check
@@ -360,34 +450,44 @@ def runner(slot):
                 if spec.get('backend') == 'project-screen':
                     pinned = executables.enter_context(project.pinned_executable(
                         spec['codex'], spec['project_validation']['codex_stamp']))
+                if spec.get('runtime'):
+                    from gpt2codex_queue_runtime import verify_launch
+                    verify_launch(spec['runtime'])
+                if spec.get('documents'):
+                    from gpt2codex_queue_documents import verify_installed as verify_documents
+                    verify_documents(spec['document_binding'], spec['number'], spec['documents'])
                 if spec.get('patches'):
                     verify_installed(spec['patch_binding'], spec['number'], spec['patches'])
                 verify_rules(spec, env)
                 proc = subprocess.Popen(args, stdin=prompt, stdout=subprocess.PIPE, stderr=err,
                                         cwd=spec['cwd'], env=env, start_new_session=True, **pinned)
-            write(slot / 'phase.json', events.metadata('exec_starting'))
-            # Alarm bounds the whole pipe stream, including a hung/oversized event.
-            def timeout(signum, frame):
-                raise TimeoutError('Codex turn timeout')
-            signal.signal(signal.SIGALRM, timeout)
-            signal.alarm(3600)
-            total = 0
-            for line in iter(lambda: proc.stdout.readline(1024 * 1024 + 1), b''):
-                total += len(line)
-                if len(line) > 1024 * 1024 or total > 32 * 1024 * 1024:
-                    raise RuntimeError('Exec output limit')
-                output.write(line)
-                output.flush()
-                was_started = events.started
-                events.accept(json.loads(line))
-                if events.started and not was_started:
-                    monitor_event(spec, 'turn_started')
-                if events.thread_id and not spec.get('_thread_recorded'):
-                    record_thread(spec, slot, events.thread_id)
-                    spec['_thread_recorded'] = True
-                write(slot / 'phase.json', events.metadata('turn_running'))
-            rc = proc.wait(timeout=10)
-            signal.alarm(0)
+            with proc.stdout, mirror_stderr(slot / 'exec.stderr'):
+                write(slot / 'phase.json', events.metadata('exec_starting'))
+                # Alarm bounds the whole pipe stream, including a hung/oversized event.
+                def timeout(signum, frame):
+                    raise TimeoutError('Codex turn timeout')
+                signal.signal(signal.SIGALRM, timeout)
+                signal.alarm(3600)
+                total = 0
+                for line in iter(lambda: proc.stdout.readline(1024 * 1024 + 1), b''):
+                    total += len(line)
+                    if len(line) > 1024 * 1024 or total > 32 * 1024 * 1024:
+                        raise RuntimeError('Exec output limit')
+                    output.write(line)
+                    output.flush()
+                    was_started = events.started
+                    event = json.loads(line)
+                    events.accept(event)
+                    if sys.stdout.isatty() and (display := console_event(event)):
+                        show_console(display)
+                    if events.started and not was_started:
+                        monitor_event(spec, 'turn_started')
+                    if events.thread_id and not spec.get('_thread_recorded'):
+                        record_thread(spec, slot, events.thread_id)
+                        spec['_thread_recorded'] = True
+                    write(slot / 'phase.json', events.metadata('turn_running'))
+                rc = proc.wait(timeout=10)
+                signal.alarm(0)
         if not events.success(rc):
             rc = rc or 125
     except Exception as exc:
@@ -405,32 +505,11 @@ def runner(slot):
         write(slot / 'error.json', {'error_type': type(exc).__name__, 'retry': False})
     leases.close()
     result = {**events.metadata('turn_finished'), 'exit_code': rc, 'finished_at': int(time.time())}
+    if spec.get('backend', 'screen') == 'screen':
+        result['automatic_resume'] = False
     write(slot / 'phase.json', result)
-    write(slot / 'result.json', result)  # Worker waits for this, NEVER screen startup/exit.
-    if rc or spec.get('backend') == 'project-screen':
-        return rc
-    try:
-        require_legacy_launch_allowed()
-        args = resume_arguments(spec, events.thread_id)
-        if spec.get('patches'):
-            verify_installed(spec['patch_binding'], spec['number'], spec['patches'])
-        verify_rules(spec, env)
-        write(slot / 'resume.json', {'thread_id': events.thread_id, 'prompt_supplied': False,
-                                    'verification': 'NOT PROVEN', 'argv': args})
-        # The runner already owns the screen PTY. No stuffing, shell, or second prompt.
-        print(f"\r\nQueue #{spec['number']}: turn finished; resuming SAME thread {events.thread_id}\r\n", flush=True)
-        tui = subprocess.Popen(args, cwd=spec['cwd'], env=env)
-        write(slot / 'phase.json', {**result, 'phase': 'tui_starting', 'tui_pid': tui.pid,
-                                   'tui_ready': 'NOT PROVEN'})
-        tui_rc = tui.wait()
-        write(slot / 'phase.json', {**result, 'phase': 'tui_exited', 'tui_exit_code': tui_rc})
-    except (OSError, RuntimeError, DispatchError) as exc:
-        if isinstance(exc, (WorkspaceStorageError, RulesError)):
-            print(str(exc), file=sys.stderr, flush=True)
-        write(slot / 'phase.json', {**result, 'phase': 'tui_failed',
-                                   'error_type': type(exc).__name__})
-        return 2
-    return 0
+    write(slot / 'result.json', result)
+    return rc
 
 
 def wait_turn(slot):
@@ -456,6 +535,7 @@ def completed_turn(slot, phase):
         uuid_ok = isinstance(thread, str) and str(uuid.UUID(thread)) == thread
         return (uuid_ok and phase.get('thread_id') == thread
                 and result.get('phase') == 'turn_finished'
+                and phase.get('automatic_resume') == result.get('automatic_resume')
                 and type(result.get('exit_code')) is int and result['exit_code'] == 0
                 and type(result.get('finished_at')) is int and result['finished_at'] > 0
                 and all(type(result.get(k)) is int and result[k] == 1
@@ -525,18 +605,70 @@ def recent_activity(slot):
     return labels[-30:]
 
 
+def project_window(slot, spec):
+    import gpt2codex_queue_project as project
+    anchor = spec.get('project_anchor', {})
+    view = project.session(spec['project'], spec['cwd'])
+    if (spec.get('backend') != 'project-screen' or spec.get('project_window_title') != slot.name
+            or view != anchor.get('view') or view['full_id'] != spec.get('project_session')):
+        raise RuntimeError('Identita projektového screenu nebo generace nesouhlasí.')
+    windows = project.windows(view)
+    if f"{anchor.get('number')}:{project.ANCHOR_TITLE}" not in windows:
+        raise RuntimeError('Ověřená kotva už v projektovém screenu není.')
+    targets = [int(number) for number, title in (window.split(':', 1) for window in windows)
+               if title == slot.name]
+    if len(targets) != 1 or targets[0] == anchor.get('number'):
+        raise RuntimeError('Ověřené okno úlohy v projektovém screenu není dostupné.')
+    if spec.get('console_window_binding') or (slot / 'window.json').exists():
+        binding = read(slot / 'window.json')
+        pid = binding['runner']['pid']
+        if (binding['number'] != targets[0] or generation(pid) != binding['runner']
+                or pid not in project._children(view['pid'])):
+            raise RuntimeError('Generace okna úlohy se změnila.')
+    project._recheck(view)
+    return view, targets[0]
+
+
 def project_window_alive(slot, spec):
-    """Read-only verification of a project-screen job, never an attach."""
-    if spec.get('backend') != 'project-screen' or spec.get('project_window_title') != slot.name:
-        return False
     try:
-        import gpt2codex_queue_project as project
-        view = project.session(spec['project'], spec['cwd'])
-        if view['full_id'] != spec.get('project_session'):
-            return False
-        return any(window.endswith(':' + slot.name) for window in project.windows(view))
-    except (OSError, RuntimeError, ValueError, KeyError, TypeError):
+        project_window(slot, spec)
+        return True
+    except (OSError, RuntimeError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
         return False
+
+
+def console_target(slot, spec, phase):
+    """Use the verified slot and window, never the default selected screen window."""
+    interactive = phase == 'tui_starting' and spec.get('backend', 'screen') == 'screen'
+    if not interactive and phase not in ('issue_accepted', 'exec_starting', 'turn_running'):
+        raise RuntimeError('Úloha nemá živou konzoli ani běžící TUI.')
+    if spec.get('backend') == 'project-screen':
+        view, _ = project_window(slot, spec)
+        # Screen accepts an exact title for preselection. A reused numeric
+        # slot cannot select a different job after the inventory check.
+        return view['directory'], ['screen', '-x', view['full_id'], '-p', slot.name]
+
+    saved = identity(slot)
+    directory = str((slot / 's').resolve(strict=True))
+    env = {**clean_env(), 'SCREENDIR': directory, 'LC_ALL': 'C', 'TERM': 'xterm'}
+    result = subprocess.run(['/usr/bin/screen', '-S', saved['full_id'], '-Q', 'windows', '%n:%t '],
+                            stdin=subprocess.DEVNULL, env=env, capture_output=True, timeout=6)
+    output = result.stdout.strip()
+    declared = spec.get('legacy_window_title')
+    # Formatted inventory is authoritative. Some older slots have no declared
+    # title. Also recognize a single unformatted window 0 with display flags
+    # in that case, excluding zombie windows and ambiguous/multi-window output.
+    title_pattern = rb'([A-Za-z_][A-Za-z0-9._-]{0,80})'
+    match = re.fullmatch(rb'0:[ \t]*' + title_pattern, output)
+    if match is None and declared is None:
+        match = re.fullmatch(rb'0[*\-$!@]*(?:\(L\))?[ \t]+' + title_pattern, output)
+    title = match[1].decode('ascii') if match else None
+    if (result.returncode or not title or title == 'g2c-anchor'
+            or (declared is not None and declared != title)
+            or (declared is not None and declared != slot.name)
+            or identity(slot) != saved):
+        raise RuntimeError('Jednoznačné okno izolovaného screen slotu nelze ověřit.')
+    return directory, ['screen', '-r', saved['full_id'], '-p', title]
 
 
 def runtime_verified(slot, spec):
@@ -627,12 +759,14 @@ def main():
                 or not os.environ.get('WINDOW', '').isdigit()
                 or not spec.get('project_window_title')):
             raise RuntimeError('Project runner/session identity mismatch')
+        write(slot / 'window.json', {'number': int(os.environ['WINDOW']),
+                                     'runner': generation(os.getpid())})
         return runner(slot)
-    saved = identity(slot)
     phase = read(slot / 'phase.json')
     if phase.get('phase') != 'tui_starting':
         raise RuntimeError('TUI is not running; exec has no live interactive attachment')
     if args.action == 'confirm-ready':
+        identity(slot)
         phase = read(slot / 'phase.json')
         if phase['phase'] != 'tui_starting' or not sys.stdin.isatty():
             raise RuntimeError('Requires local terminal and running TUI')
@@ -645,10 +779,11 @@ def main():
                                    'at': int(time.time())})
         # Separate evidence file avoids racing the runner's lifecycle updates.
         return 0
-    env = clean_env()
-    env['SCREENDIR'] = str(slot / 's')
-    # -r refuses an attached session; never force-detach another GUI/client.
-    os.execvpe('screen', ['screen', '-r', saved['full_id']], env)
+    spec = read(slot / 'spec.json')
+    if spec.get('backend', 'screen') != 'screen':
+        raise RuntimeError('Legacy resume requires an isolated screen slot')
+    directory, attach = console_target(slot, spec, phase['phase'])
+    os.execve('/usr/bin/screen', attach, {**clean_env(), 'SCREENDIR': directory})
 
 
 if __name__ == '__main__':

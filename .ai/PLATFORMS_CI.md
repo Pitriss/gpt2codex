@@ -2,7 +2,7 @@
 
 ## Current stable release target
 
-Package version target `0.1.4`, tag `v0.1.4`; workflow `.github/workflows/release.yml`.
+Package version target `0.1.5`, tag `v0.1.5`; workflow `.github/workflows/release.yml`.
 Publication remains operator-controlled: `RELEASE_PUBLISH_ENABLED=true` and
 GitHub environment `stable-release` are required for the publish job.
 Tag pushes run mandatory Rust/Qt tests, build and Debian 13 install/remove

@@ -1,0 +1,14 @@
+# Example only. Adapt the existing user unit and keep its environment/options.
+[Unit]
+Description=gpt2codex private GitHub Queue Worker
+
+[Service]
+Type=exec
+# Set the existing managed Queue workspace, independently of installed code.
+ExecStart=/usr/bin/python3 -E -s -B /usr/share/gpt2codex/gpt2codex_queue_runtime.py --repo-root /absolute/existing/queue-workspace watch --interval 20
+# Keep independent screen servers and completed interactive handoffs alive.
+KillMode=process
+Restart=on-failure
+
+[Install]
+WantedBy=default.target

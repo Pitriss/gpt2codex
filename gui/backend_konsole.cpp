@@ -1,6 +1,7 @@
 // Optional KDE Konsole KPart backend. Mirrors the documented KF6 Dolphin
 // terminal-panel creation flow; never asks Konsole to start its own shell.
 #include "backend_interface.h"
+#include "queue_scrollback.h"
 #include <KParts/ReadOnlyPart>
 #include <KActionCollection>
 #include <KXMLGUIClient>
@@ -54,6 +55,7 @@ public:
             if (QString::fromLatin1(child->metaObject()->className())
                     .endsWith(QStringLiteral("TerminalDisplay"))) {
                 focusTarget = child;
+                new g2c::QueueScrollback(this, child);
                 break;
             }
         }

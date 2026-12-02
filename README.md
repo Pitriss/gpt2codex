@@ -5,7 +5,7 @@ persistent Codex terminals. GNU screen is the default multiplexer; tmux is an
 optional per-project preference. Konsole KPart and QTermWidget are independent
 terminal backends. Codex is supplied separately by the operator.
 
-The Debian package release target is **0.1.4** (tag `v0.1.4`).
+The Debian package release target is **0.1.5** (tag `v0.1.5`).
 A pushed stable tag starts isolated Debian package builds and release tests.
 Publication happens only after mandatory checks and the configured
 GitHub environment and RELEASE_PUBLISH_ENABLED gate. Debian 13 amd64 is
@@ -14,6 +14,17 @@ runs all package tests under a full-system ARMv7 kernel and may supplement an
 existing approved release only after its own validation. Consult the actual
 release assets and CI results; preparing a version does not publish it or
 establish native ARM hardware or Devuan compatibility.
+
+## GitHub Queue in 0.1.5
+
+- Project-screen is the default when no backend is configured. Existing
+  explicit backend selections are honored. The worker keeps polling while
+  jobs run and supports opt-in parallel execution across projects.
+- Queue Console attaches to the verified live screen window. Text logs
+  remain available after the window exits. Completed legacy jobs release
+  their screen slot process. Continue a verified thread explicitly with Codex.
+- The [Queue guide](gpt2codex-github-queue-README.md) covers document attachments
+  in both directions and switching between installed PROD and local DEV.
 
 ## GitHub Queue in 0.1.4
 
@@ -33,6 +44,36 @@ establish native ARM hardware or Devuan compatibility.
   a verified idle project anchor before claiming a job.
 
 See the [Queue guide](gpt2codex-github-queue-README.md) for setup and limits.
+
+### Final v0.1.5 release checks
+
+Run from the checkout on the Debian build host. The screen test uses only an
+owned synthetic fixture. Check that the fixture ran without skips.
+
+```sh
+G2C_QUEUE_SCREEN_FIXTURE=1 TMPDIR="$PWD/.tmp" python3 -B tests/unit/gpt2codex-queue-screen-test.py EventTests.test_real_screen_inventory_and_detach
+dpkg-checkbuilddeps && python3 -B gpt2codex-alpha.py build-local
+```
+
+If only Debian's Cargo and Rust package registration is missing and a working
+Rust toolchain is already installed, use the existing diagnostic build mode:
+
+```sh
+python3 -B gpt2codex-alpha.py build-local --allow-unmanaged-rust-toolchain
+```
+
+Review the staged diff and include the source files for the runtime, documents,
+Qt scrollback, service example and runtime tests. After the approved commit on
+`main`, the operator starts the existing tag workflow:
+
+```sh
+git tag -a v0.1.5 -m "gpt2codex v0.1.5"
+git push --atomic origin main refs/tags/v0.1.5
+```
+
+The workflow publishes only with `RELEASE_PUBLISH_ENABLED=true`, approval in
+`stable-release`, and the required Debian amd64 build and install receipt.
+For activation and rollback see the [Queue guide](gpt2codex-github-queue-README.md#aktivace-prod-a-návrat-na-dev).
 
 ## Safety and current limits
 

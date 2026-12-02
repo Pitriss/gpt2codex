@@ -2,7 +2,7 @@
 Type=Application
 Name=gpt2codex
 Comment=View registered persistent Codex terminal sessions
-Exec=gpt2codex-gui
+Exec=/usr/bin/python3 -E -s -B /usr/share/gpt2codex/gpt2codex_queue_runtime.py gui
 Icon=utilities-terminal
 Terminal=false
 Categories=Development;Utility;

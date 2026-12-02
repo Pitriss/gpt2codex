@@ -37,6 +37,8 @@ if [ "$mode" = build ] || [ "$mode" = quick ]; then
         python3 -B ./tests/unit/gpt2codex-queue-recovery-test.py
         # The main Queue suite includes offline sandbox profile coverage.
         python3 -B ./tests/unit/gpt2codex-github-queue-test.py
+        python3 -B ./tests/unit/gpt2codex-queue-runtime-test.py
+        python3 -B ./tests/unit/gpt2codex-queue-screen-test.py QueueScreenTests.test_completed_legacy_dispatches_next_job_and_preserves_explicit_resume
         python3 -B ./tests/unit/gpt2codex-queue-rules-test.py RulesTests
         python3 ./tests/unit/gpt2codex-alpha-test.py --light
         python3 ./tests/unit/gpt2codex-ci-test.py
@@ -52,6 +54,8 @@ if [ "$mode" = build ] || [ "$mode" = quick ]; then
     python3 ./tests/unit/gpt2codex-alpha-test.py
     python3 -B ./tests/unit/gpt2codex-queue-recovery-test.py
     python3 -B ./tests/unit/gpt2codex-github-queue-test.py
+    python3 -B ./tests/unit/gpt2codex-queue-runtime-test.py
+    python3 -B ./tests/unit/gpt2codex-queue-screen-test.py QueueScreenTests.test_completed_legacy_dispatches_next_job_and_preserves_explicit_resume
     python3 -B ./tests/unit/gpt2codex-queue-rules-test.py RulesTests
     python3 ./tests/unit/gpt2codex-ci-test.py
     sh -n ./gpt2codex-alpha-container.sh

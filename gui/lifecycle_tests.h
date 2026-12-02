@@ -80,6 +80,87 @@ class GuiLifecycleTests final : public QObject {
         return {ticket, sequence, kind, "synthetic-turn-1", 1, phase, {}, true};
     }
 private Q_SLOTS:
+    void queueRuntimeAndArtifactPresentation() {
+        const QJsonObject prod{{"mode", "prod"}, {"bridge_cli", "/fixture/bridge"},
+            {"queue_dir", "/fixture/python"}, {"gui", "/fixture/gui"}};
+        const QJsonObject dev{{"mode", "dev"}};
+        QJsonObject state{{"selected", "dev"}, {"running", QJsonObject{{"runtime", prod}, {"launcher", true}}},
+            {"available", QJsonObject{{"prod", prod}, {"dev", dev}}}};
+        const QString label = queueRuntimeLabel(state);
+        QVERIFY(label.contains(QStringLiteral("Běží PROD · zvoleno DEV")));
+        QVERIFY(label.contains(QStringLiteral("/fixture/python")));
+        QVERIFY(queueRuntimeSwitchAvailable(state, "dev"));
+        state.insert("available", QJsonObject{{"prod", prod}, {"dev", QJsonObject{{"error", "missing build"}}}});
+        QVERIFY(!queueRuntimeSwitchAvailable(state, "dev"));
+        state.insert("selected", "prod");
+        QVERIFY(!queueRuntimeSwitchAvailable(state, "prod"));
+
+        MainWindow gui(Options{});
+        QVERIFY(gui.findChild<QLabel *>("queueRuntimeStatus"));
+        auto *devButton = gui.findChild<QPushButton *>("devRuntimeButton");
+        QVERIFY(devButton && !devButton->isEnabled());
+        const QJsonObject doc{{"name", "input.md"}, {"size", 50000}, {"sha256", "in-digest"}};
+        const QJsonObject outgoing{{"name", "report.md"}, {"size", 60000}, {"type", "text/markdown"},
+            {"sha256", "out-digest"}, {"number", 3}, {"diagnostic", "remote_verified"}};
+        const QString view = queueTaskWithPatches(QJsonObject{
+            {"documents", QJsonArray{doc}}, {"artifact_publication", QJsonObject{{"files", QJsonArray{outgoing}}}},
+            {"task", "Fixture"}});
+        QVERIFY(view.contains(QStringLiteral("input.md")));
+        QVERIFY(view.contains(QStringLiteral("artifact:3")));
+        QVERIFY(view.contains(QStringLiteral("remote_verified")));
+        QVERIFY(view.endsWith(QStringLiteral("Fixture")));
+    }
+
+    void queueRuntimeRejectsMixedGuiAndBridge() {
+        QTemporaryDir dir(fixtureTemplate());
+        QVERIFY(dir.isValid());
+        const QString root = QDir(dir.path()).canonicalPath();
+        QVERIFY(g2cmarkertest::write(root + "/gpt2codex_queue_screen.py", "# fixture\n"));
+        QVERIFY(g2cmarkertest::write(root + "/gpt2codex-github-queue.py", "# fixture\n"));
+        const QString path = root + "/queue.json";
+        const QString app = QCoreApplication::applicationFilePath();
+        const OptionDefaults defaults{"/bin/false", root + "/default.toml", path};
+        const QString registry = root + "/registry.toml";
+        const QString helper = root + "/gpt2codex_queue_screen.py";
+        QJsonObject variant{{"bridge_cli", "/bin/true"}, {"gui", app}, {"queue_dir", root}};
+        auto writeConfig = [&] {
+            return g2cmarkertest::json(path, QJsonObject{{"runtime_mode", "dev"},
+                {"registry_config", registry},
+                {"runtime_paths", QJsonObject{{"dev", variant}}}});
+        };
+        QVERIFY(writeConfig());
+        const QStringList args{app, "--queue-only", "--queue-repo-root", root};
+        Options valid;
+        QString error;
+        QVERIFY2(parseOptions(args, valid, error, defaults), qPrintable(error));
+        QCOMPARE(valid.runtimeMode, QStringLiteral("dev"));
+        QCOMPARE(valid.config, registry);
+        QCOMPARE(valid.queueHelper, helper);
+        QVERIFY(queueRuntimeCurrent(valid));
+
+        QVERIFY(QDir(root).mkdir("other"));
+        const QString otherHelper = root + "/other/gpt2codex_queue_screen.py";
+        QVERIFY(g2cmarkertest::write(otherHelper, "# other helper\n"));
+        QVERIFY(g2cmarkertest::write(root + "/other/gpt2codex-github-queue.py", "# other CLI\n"));
+        for (const auto &overrideArgs : {QStringList{"--bridge-cli", "/bin/false"},
+                QStringList{"--queue-helper", otherHelper},
+                QStringList{"--config", root + "/other.toml"}}) {
+            Options mixed;
+            QVERIFY(!parseOptions(args + overrideArgs, mixed, error, defaults));
+        }
+        Options changed = valid;
+        changed.queueHelper = otherHelper;
+        QVERIFY(!queueRuntimeCurrent(changed));
+        changed = valid;
+        changed.config = root + "/other.toml";
+        QVERIFY(!queueRuntimeCurrent(changed));
+        variant.insert("gui", "/bin/true");
+        QVERIFY(writeConfig());
+        QVERIFY(!queueRuntimeCurrent(valid));
+        Options wrong;
+        QVERIFY(!parseOptions(args, wrong, error, defaults));
+    }
+
     void workerRateLimitPayloads() {
         using namespace g2cworker;
         const QJsonObject five{{"usedPercent", 99}, {"windowDurationMins", 300}, {"resetsAt", 1730947200}};
@@ -275,15 +356,19 @@ private Q_SLOTS:
     void queueAllowlistAndExplicitConfig() {
         QTemporaryDir fixture(fixtureTemplate()); QVERIFY(fixture.isValid());
         const auto config = fixture.path() + "/cli.toml";
+        const OptionDefaults paths{"/bin/true", fixture.filePath("default.toml"),
+            fixture.filePath("default-queue.json"), [] { return QString(); }};
         Options options; QString error;
-        QVERIFY(parseOptions({"gui", "--config", config, "--queue-config", fixture.path() + "/queue.json"}, options, error));
+        QVERIFY2(parseOptions({"gui", "--config", config, "--queue-config", fixture.filePath("queue.json")},
+            options, error, paths), qPrintable(error));
         QCOMPARE(options.config, config);
         QVERIFY(listArguments(options).contains(config));
         const auto attach = attachArguments(options, live);
         QVERIFY(attach.contains(config));
         Options defaults;
-        QVERIFY(parseOptions({"gui"}, defaults, error));
-        QCOMPARE(defaults.config, defaultBridgeConfig());
+        QVERIFY2(parseOptions({"gui"}, defaults, error, paths), qPrintable(error));
+        QCOMPARE(defaults.config, paths.registryConfig);
+        QCOMPARE(defaults.queueConfig, paths.queueConfig);
         QVERIFY(listArguments(defaults).contains(defaults.config));
         QSet<QString> ids{"preserved"};
         QVERIFY(!queueAllowedProjects(options.queueConfig, ids, error));
@@ -551,23 +636,29 @@ else:
     }
 
     void queueDefaultsAndOverrides() {
-        Options options; QString error;
-        QVERIFY2(parseOptions({"gui"}, options, error), qPrintable(error));
-        QVERIFY(QFileInfo(options.bridgeCli).isExecutable());
-        QVERIFY(options.queueHelper.endsWith("gpt2codex_queue_screen.py"));
         QTemporaryDir fixture(fixtureTemplate()); QVERIFY(fixture.isValid());
+        QVERIFY(QDir(fixture.path()).mkdir("default"));
+        const QString defaultHelper = fixture.filePath("default/gpt2codex_queue_screen.py");
+        QVERIFY(g2cmarkertest::write(defaultHelper, "# default helper\n"));
+        QVERIFY(g2cmarkertest::write(fixture.filePath("default/gpt2codex-github-queue.py"), "# default CLI\n"));
         const QString helper = fixture.path() + "/gpt2codex_queue_screen.py";
         const QString queue = fixture.path() + "/gpt2codex-github-queue.py";
         QFile file(helper); QVERIFY(file.open(QIODevice::WriteOnly)); file.close();
         QFile cliFile(queue); QVERIFY(cliFile.open(QIODevice::WriteOnly)); cliFile.close();
+        const OptionDefaults defaults{"/bin/true", fixture.filePath("default.toml"),
+            fixture.filePath("default-queue.json"), [defaultHelper] { return defaultHelper; }};
+        Options options; QString error;
+        QVERIFY2(parseOptions({"gui"}, options, error, defaults), qPrintable(error));
+        QCOMPARE(options.bridgeCli, QFileInfo(defaults.bridgeCli).canonicalFilePath());
+        QCOMPARE(options.queueHelper, QFileInfo(defaultHelper).canonicalFilePath());
         Options overrideOptions;
-        QVERIFY(parseOptions({"gui", "--bridge-cli", options.bridgeCli,
-            "--queue-helper", helper, "--queue-only"}, overrideOptions, error));
+        QVERIFY2(parseOptions({"gui", "--bridge-cli", "/bin/false",
+            "--queue-helper", helper, "--queue-only"}, overrideOptions, error, defaults), qPrintable(error));
         QCOMPARE(overrideOptions.queueHelper, QFileInfo(helper).canonicalFilePath());
-        QCOMPARE(overrideOptions.bridgeCli, options.bridgeCli);
+        QCOMPARE(overrideOptions.bridgeCli, QFileInfo("/bin/false").canonicalFilePath());
         QVERIFY(overrideOptions.queueOnly);
         Options wrongHelper;
-        QVERIFY(!parseOptions({"gui", "--queue-helper", queue, "--queue-only"}, wrongHelper, error));
+        QVERIFY(!parseOptions({"gui", "--queue-helper", queue, "--queue-only"}, wrongHelper, error, defaults));
         QVERIFY(error.contains("gpt2codex_queue_screen.py"));
         const QString checkout = fixture.path() + "/checkout";
         QVERIFY(QDir().mkpath(checkout + "/.tmp"));
@@ -579,11 +670,12 @@ else:
         QCOMPARE(configFile.write(bytes), qint64(bytes.size())); configFile.close();
         Options installedOptions;
         QVERIFY2(parseOptions({"gui", "--queue-helper", helper, "--queue-config", config,
-            "--queue-only"}, installedOptions, error), qPrintable(error));
+            "--queue-only"}, installedOptions, error, defaults), qPrintable(error));
         QCOMPARE(installedOptions.queueRepoRoot, QFileInfo(checkout).canonicalFilePath());
         QVERIFY(installedOptions.queueRootError.isEmpty());
         Options duplicate;
-        QVERIFY(!parseOptions({"gui", "--bridge-cli", options.bridgeCli, "--queue-only", "--queue-only"}, duplicate, error));
+        QVERIFY(!parseOptions({"gui", "--bridge-cli", options.bridgeCli, "--queue-only", "--queue-only"},
+            duplicate, error, defaults));
     }
     void queuePatchDetailsBlockUnverifiedApproval() {
         QTemporaryDir fixture(fixtureTemplate()); QVERIFY(fixture.isValid());
@@ -728,11 +820,137 @@ else:
         tabs->setCurrentWidget(alpha);
         QVERIFY(!alphaFollow->isChecked());
         QCOMPARE(alphaScroll->value(), 20);
+        auto *mode = alpha->findChild<QComboBox *>("queueActivityMode");
+        QVERIFY(mode);
+        QCOMPARE(mode->currentText(), QStringLiteral("Text log"));
+        const int tabCount = tabs->count();
+        mode->setCurrentIndex(1);
+        QCOMPARE(tabs->count(), tabCount);
+        QCOMPARE(tabs->currentWidget(), alpha);
+        QCOMPARE(backend.starts, 1);
+        QCOMPARE(backend.arguments.last(2), (QStringList{"gui-console", "21"}));
+        QVERIFY(!alphaFollow->isVisible());
+        QVERIFY(publish(150));
+        QTRY_VERIFY(alphaEvents->toPlainText().endsWith("event 150"));
+        mode->setCurrentIndex(0);
+        QVERIFY(alphaFollow->isVisible() && !alphaFollow->isChecked());
+        QCOMPARE(alphaScroll->value(), 20);
         alphaFollow->click();
         QVERIFY(alphaFollow->isChecked());
         QCOMPARE(alphaScroll->value(), alphaScroll->maximum());
-        QCOMPARE(backend.starts, 0);
+        mode->setCurrentIndex(1);
+        QCOMPARE(backend.starts, 2); // The unverified target can be checked again.
+        QPointer<QueueActivityPage> closed = alpha;
+        tabs->tabCloseRequested(tabs->indexOf(alpha));
+        QTRY_VERIFY(closed.isNull());
+        QVERIFY(backend.last.isNull());
+        for (auto *action : window.findChildren<QAction *>()) {
+            if (action->text() == QStringLiteral("Zobrazit skryté záložky")) { action->trigger(); break; }
+        }
+        QTRY_COMPARE(tabs->findChildren<QueueActivityPage *>().size(), 2);
+        QCOMPARE(backend.starts, 2);
+        for (auto *page : tabs->findChildren<QueueActivityPage *>()) {
+            if (page->number() != 21) { continue; }
+            tabs->setCurrentWidget(page);
+            auto *reopenedMode = page->findChild<QComboBox *>("queueActivityMode");
+            QVERIFY(reopenedMode && reopenedMode->currentIndex() == 0);
+            reopenedMode->setCurrentIndex(1);
+        }
+        QCOMPARE(backend.starts, 3);
+        QCOMPARE(backend.arguments.last(2), (QStringList{"gui-console", "21"}));
     }
+
+    void queueConsoleNativeDataRendering_data() {
+        QTest::addColumn<QString>("backend");
+        QTest::newRow("konsole") << QStringLiteral("konsole");
+        QTest::newRow("qtermwidget") << QStringLiteral("qtermwidget");
+    }
+
+    void queueConsoleNativeDataRendering() {
+        QFETCH(QString, backend);
+        BackendRegistry backends(nullptr, QStringLiteral("dev"));
+        if (!backends.available(backend)) { QSKIP("Terminal backend unavailable."); }
+        QTemporaryDir fixture(fixtureTemplate());
+        QVERIFY(fixture.isValid());
+        const QString script = fixture.filePath("gpt2codex-github-queue.py");
+        const QByteArray source = QJsonDocument(QJsonArray{QStringLiteral(G2C_GUI_SOURCE_ROOT)}).toJson(
+            QJsonDocument::Compact);
+        // Capture errors from parsing and importing the generated payload
+        // before a failed child closes the terminal view.
+        QVERIFY(g2cmarkertest::write(script, QByteArray(R"PY(import pathlib
+import runpy
+import sys
+root = pathlib.Path(__file__).parent
+sys.stderr = (root / 'stderr').open('w', encoding='utf-8', buffering=1)
+sys.path.insert(0, )PY") + source + R"PY([0])
+with (root / 'startup').open('w') as startup:
+    print(f'argv={sys.argv[1:]!r}; tty={sys.stdout.isatty()}; '
+          f'ignore_environment={sys.flags.ignore_environment}; no_user_site={sys.flags.no_user_site}',
+          file=startup)
+runpy.run_path(str(root / 'fixture_console.py'), run_name='__main__')
+)PY"));
+        QVERIFY(g2cmarkertest::write(fixture.filePath("fixture_console.py"), R"PY(import pathlib
+import sys
+import time
+from gpt2codex_queue_screen import console_event, show_console
+
+root = pathlib.Path(__file__).parent
+def wait_for(name):
+    for _ in range(500):
+        if (root / name).exists():
+            return
+        time.sleep(0.01)
+    raise RuntimeError(f'Timed out waiting for fixture signal {name}')
+assert sys.argv[1:] == ['gui-console', '21', '--key', 'synthetic'], sys.argv[1:]
+assert sys.stdout.isatty(), 'Console stdout is not a PTY'
+(root / 'ready').touch()
+wait_for('message')
+show_console(console_event({'type': 'item.completed', 'item': {'type': 'agent_message', 'text': 'Agent message'}}))
+wait_for('command')
+show_console(console_event({'type': 'item.started', 'item': {'type': 'command_execution', 'command': 'printf sample'}}))
+show_console(console_event({'type': 'item.completed', 'item': {'type': 'command_execution', 'aggregated_output': 'sample', 'exit_code': 0}}))
+wait_for('finish')
+)PY"));
+        Options options;
+        options.queueHelper = script;
+        QueueActivityPage page(21, options, backends, backend, nullptr);
+        page.update(QJsonObject{{"number", 21}, {"backend", "screen"}, {"phase", "turn_running"},
+            {"queue_status", "running"}, {"runtime_verified", true}, {"console_key", "synthetic"}});
+        page.resize(820, 560);
+        page.show();
+        auto *mode = page.findChild<QComboBox *>("queueActivityMode");
+        QVERIFY(mode);
+        mode->setCurrentIndex(1);
+        const auto diagnostics = [&] {
+            const auto *hint = page.findChild<QLabel *>("queueConsoleHint");
+            return QStringLiteral("%1: %2\nPython: %3\nStartup: %4\nStderr: %5")
+                .arg(backend, hint ? hint->text() : QString(),
+                     QStandardPaths::findExecutable("python3"),
+                     QString::fromUtf8(g2cmarkertest::bytes(fixture.filePath("startup"))),
+                     QString::fromUtf8(g2cmarkertest::bytes(fixture.filePath("stderr"))));
+        };
+        QTRY_VERIFY2(QFileInfo::exists(fixture.filePath("ready")), qPrintable(diagnostics()));
+        QWidget *display = nullptr;
+        for (auto *child : page.findChildren<QWidget *>()) {
+            if (QByteArray(child->metaObject()->className()).endsWith("TerminalDisplay")) {
+                display = child;
+                break;
+            }
+        }
+        QVERIFY(display && display->isVisible());
+        const QImage empty = display->grab().toImage();
+        QVERIFY(g2cmarkertest::write(fixture.filePath("message"), "go"));
+        QTRY_VERIFY2(display->grab().toImage() != empty, qPrintable(diagnostics()));
+        const QImage message = display->grab().toImage();
+        QVERIFY(g2cmarkertest::write(fixture.filePath("command"), "go"));
+        QTRY_VERIFY2(display->grab().toImage() != message, qPrintable(diagnostics()));
+        mode->setCurrentIndex(0);
+        QVERIFY(!display->isVisible());
+        mode->setCurrentIndex(1);
+        QVERIFY(display->isVisible());
+        QVERIFY(g2cmarkertest::write(fixture.filePath("finish"), "go"));
+    }
+
     void markerHelperAndWatcherThreeSessions() {
         using namespace g2cattention;
         using namespace g2cmarkertest;

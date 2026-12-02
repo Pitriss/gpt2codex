@@ -8,17 +8,50 @@ In 0.1.4 the short handoff handles verified attachment references and records
 a local diagnostic when detail is rejected. **Follow log** in Queue Worker
 controls whether the monitor scrolls to new events.
 
-## Project-screen canary
+## Výchozí backend a konzole Queue
 
-The `project-screen` backend requires explicit local canary opt-in and a
-registered, ready GNU screen project. For an eligible manual or preapproved
-job, the worker verifies or prepares an idle project anchor before claim.
-It can reuse a verified anchor, register an independently verified anchor-only
-screen, or request an anchor from the Rust bridge. Busy projects keep their
-approval and can retry on a later poll. The canary does not resume an idle
-Codex TUI automatically. The default backend is still `exec`.
-See the [historical dispatch design](.ai/QUEUE_PROJECT_DISPATCH.md) for the
-broader supervisor work.
+Nová konfigurace i konfigurace bez volby backendu používá `project-screen`.
+Worker před claimem ručně schválené i preapproved úlohy ověří nebo připraví
+kotvu registrovaného projektu. Úloha běží ve vlastním okně GNU screen.
+Explicitní volby `screen` (izolovaný slot)
+a `exec` (bez multiplexeru) jsou dál dostupné. Existující
+`project_screen_canary: false` výslovně zakazuje projektový backend.
+
+Změnu existujícího `screen` provádí místní operátor v klidu fronty.
+Ověřte `list-active` a `worker-ready` a vyřešte případné nejasné claimy.
+V soukromé konfiguraci změňte `execution_backend` na `project-screen` a znovu
+ověřte připravenost. Případný výslovný zákaz změňte pouze rozhodnutím operátora.
+Použijte běžný restart jediného nečinného Workeru. Změna se týká nových
+schválení. Dříve schválené úlohy si ponechají backend a existující claimy svůj stav.
+
+Watch přijímá nové Issue a oznamuje schválení i během vykonávání. Pro
+souběh projektových úloh zapněte existující `project_parallel_canary`
+a nastavte `project_parallel_capacity` na kladné celé číslo. Projekty
+sdílejí tuto kapacitu a v každém projektu se úlohy berou v pořadí podle čísla.
+Nevyřešené claimy se započítávají, protože jejich běh může pokračovat.
+Legacy backendy a sériový režim dál vyžadují výlučný zámek.
+
+V záložce konkrétní úlohy přepněte **Text log** na **Console**. Screen backendy
+připojí ověřené existující okno úlohy a `exec` sleduje místní stdout a stderr.
+Během neinteraktivního turnu konzole zobrazuje zprávy, příkazy a jejich výstup.
+Po dokončení nového legacy jobu skončí jeho okno. Console oznámí, že živé
+okno není dostupné. **Text log** a historie zůstávají dostupné. Ruční screen a
+tmux relace používají svůj stávající způsob připojení. Volba **Follow log**
+patří k textovému pohledu. V režimu `--queue-only` je dostupná diagnostika bez
+terminálů. Obsah konzole zůstává místní.
+
+Na hostiteli nejprve ověřte lokální Unix socket syntetickým testem.
+
+```sh
+TMPDIR="$PWD/.tmp" python3 -B tests/unit/gpt2codex-project-canary-test.py CanaryTests.test_unix_peer_pid_is_verified
+```
+
+Pak použijte izolovaný syntetický job s výstupem na stdout
+i stderr. V běžném GUI otevřete jeho záložku souběžně s obsazenou testovací
+relací, přepněte pohled, záložku zavřete a znovu zobrazte. Ověřte přesný slot
+nebo okno, nezměněný běh a dostupný textový výpis. Stejnou zkoušku proveďte v
+Konsole a QTermWidgetu. Pro legacy ověřte, že syntetické resume používá tentýž
+thread. Samotná kotva se jako konzole zobrazit nesmí.
 
 ## Security boundaries
 
@@ -108,8 +141,8 @@ permissions, user Codex configuration and authentication are not modified.
 
 The normalized policy and resolved paths are part of the durable approval
 snapshot. Changing the policy or retargeting a granted directory symlink before
-claim revokes the approval. Launch and automatic screen TUI resume use the same
-pinned native profile via `-c default_permissions`/`-c permissions...` and
+claim revokes the approval. Queue launches use the pinned native profile
+via `-c default_permissions`/`-c permissions...` and
 `--strict-config`, without a competing `--sandbox` argument. Manual tasks keep
 the existing launch options. Profiles are invocation-local, not persisted in
 Codex config. Unsupported configurations must fail, not fall back.
@@ -446,14 +479,29 @@ Nový slot `qNUMBER-NONCE` vznikne v `.log/github-queue/screens/`, jeho vlastní
 Prompt má 0600 v `.tmp/github-queue/` a jde výhradně přes stdin do `exec --json -`.
 Backend odmítne chybějící ChatGPT login; odstraní API/GitHub key env a nastaví
 OpenAI provider a `approval_policy=never`. Neprovádí login/logout ani API fallback.
-Předává schválený `read-only` / `workspace-write` také do resume.
-
 Po přesně jednom `thread.started`, jednom `turn.started`, jednom `turn.completed`
-a exit 0 worker zaznamená dokončení turnu. Teprve potom wrapper ve stejném screen
-spustí `codex resume UUID`, bez promptu. Běžící screen sám neznamená úspěch.
-TUI se během exec neslibuje. `done` popisuje první turn; TUI může dál čekat na vstup.
-Soukromá `events.jsonl` měří první turn; počet dalších interaktivních turnů zatím
-není automaticky měřen. Žádný surový výstup ani UUID nejde automaticky na GitHub.
+a exit 0 worker zaznamená dokončení a UUID. Od 0.1.5 legacy runner po zápisu
+výsledku skončí a nechá další úlohu projít běžnými kontrolami fronty.
+Soukromá `events.jsonl` zachovává výstup prvního turnu.
+
+### Pokračování ve stejném vlákně
+
+V historii Queue otevřete detail dokončené úlohy. Zkopírujte její UUID vlákna.
+U legacy screenu lze místně spustit `python3 -B gpt2codex_queue_screen.py list`
+a ověřit stejné číslo Issue, slot, UUID a hodnotu `turn_done: true`. Pro PROD
+použijte instalovaný helper s `--repo-root` nastaveným na pracovní kořen Queue.
+Až je projekt volný, spusťte v jeho běžném místním terminálu:
+
+```sh
+codex resume UUID
+```
+
+Nahraďte UUID ověřenou hodnotou. Codex otevře stejnou konverzaci bez úvodního
+promptu. Další turn zadáte ručně a použije běžná místní oprávnění Codexu.
+Při potřebě omezení nastavte odpovídající sandbox i pro ruční pokračování.
+Projektová fronta živý ruční Codex dál rozpoznává jako obsazený projekt.
+
+### Diagnostika starších interaktivních slotů
 
 Otevření konkrétní úlohy v nově sestaveném Qt6, bez autoattach jiných relací:
 
@@ -461,7 +509,7 @@ Otevření konkrétní úlohy v nově sestaveném Qt6, bez autoattach jiných re
 ./target/release/gpt2codex-gui --bridge-cli "$PWD/target/release/gpt2codex" --queue-helper "$PWD/gpt2codex_queue_screen.py" --queue-only
 ```
 
-Po dokončení exec vyberte Issue a **Otevřít vybranou úlohu**. Během exec je attach zakázán, aby čekající vstup nezaložil další turn. V běžném GUI stejné přepínače bez
+Stávající živé legacy TUI ze staršího vydání lze připojit přes **Otevřít vybranou úlohu**. V běžném GUI stejné přepínače bez
 `--queue-only` přidají nabídku **Relace → GitHub Queue úlohy…**; běžný režim zachová
 stávající Bridge autoattach. Queue okno má vlastní terminál a nenahrazuje projektovou
 záložku. Zavření terminálového okna odpojí klienta. Žádný force-detach nebo restart;
@@ -478,8 +526,8 @@ Listing rozlišuje `issue_accepted`, `exec_starting`, `turn_running`, `turn_fini
 `tui_starting`, `tui_ready` (pouze vizuálně potvrzené), `tui_exited`, `tui_failed`, `launch_failed`
 a `launch_unknown`; ztráta serveru během aktivní fáze je `interrupted_unknown`. `attachable=false` znamená chybějící nebo neověřenou identitu.
 Attach revaliduje celý ID, PID/start ticks, boot ID a device/inode vlastního socketu.
-`resume.json` zaznamenává přesný UUID a absenci promptu; `result.json` dokončení
-prvního turnu. Samotný start procesu TUI je vždy **NOT PROVEN** pro readiness.
+U starších slotů zaznamenává `resume.json` přesný UUID a absenci promptu.
+`result.json` zaznamenává dokončení turnu.
 Po vizuálním ověření stejného thread UUID a vstupní řádky v Qt6 lze uložit důkaz:
 
 ```sh
@@ -492,33 +540,18 @@ do otevřeného Codex TUI. Toto je nový, uživatelem zadaný turn stejné konve
 Po TUI exit není automatické znovuspuštění. Volatilní metadata nejsou recovery
 mechanismus; při ztrátě `.log` trvá durable queue claim a nic se nereplayuje.
 
-Cílené ověření (mock není E2E důkaz):
+Cílené ověření používá syntetické procesy:
 
 ```sh
-PYTHONDONTWRITEBYTECODE=1 TMPDIR="$PWD/.tmp" python3 tests/unit/gpt2codex-queue-screen-test.py
-python3 gpt2codex-queue-screen-smoke.py
+G2C_QUEUE_SCREEN_FIXTURE=1 TMPDIR="$PWD/.tmp" python3 -B tests/unit/gpt2codex-queue-screen-test.py
 ```
-
-Druhý příkaz vytváří pouze nový syntetický screen a sám ukončí svůj fake TUI.
-Volitelný **jeden skutečný read-only smoke** bez GitHub credentials/state:
-
-```sh
-python3 gpt2codex-queue-screen-smoke.py --real --approve-read-only-smoke
-```
-
-Tento skutečný smoke není náhrada testu přijatého Issue. Při selhání ho neopakujte
-bez nového explicitního schválení. V sandboxu této implementace vlastní AF_UNIX
-bind vrací EPERM a nový syntetický screen skončil před Codexem. Skutečný turn,
-resume UUID a živý Qt6 attach jsou **NOT RUN / NOT PROVEN**; Definition of Done
-zatím není splněna. Na hostu proveďte jednu přijatou read-only úlohu příkazem výše,
-pak Qt6 attach a vizuální kontrolu. Nepřidávejte oprávnění do této Codex relace.
 
 Návrat na původní backend: další Issue schvalujte bez `--backend screen` a použijte
 běžný worker. Dosud neclaimnutý `approved-screen` lze místně `reject NUMBER`;
 nezmění se potichu na `exec`. Již spuštěný prompt se znovu nespouští. Ponechání
 nového slotu nemění primární projektovou relaci ani službu.
 
-## Automatický screen backend v jediném workeru (Issue 16)
+## Historický automatický screen backend v jediném workeru (Issue 16)
 
 Tato implementace nahrazuje výše uvedený ruční screen MVP pro běžný provoz.
 Produkční konfigurace ani běžící služba nebyly v tomto jobu změněny.
@@ -582,9 +615,8 @@ neodstraní durable claim a neopravňuje replay.
    ověřte její SHA přes `show NUMBER` a schvalte ji běžným
    `python3 -B gpt2codex-github-queue.py approve NUMBER SHA12`.
    Bez dalšího runner příkazu vyčkejte na dokončení prvního turnu. Ověřte durable
-   vazbu, právě jeden receipt a jeden věcný handoff bez fallbacku. V existující
-   Qt6 záložce GitHub Queue otevřete nový slot a vizuálně ověřte stejné UUID
-   a idle TUI. Volitelné `confirm-ready SLOT` uchová místní vizuální důkaz.
+   vazbu, právě jeden receipt a jeden věcný handoff bez fallbacku. U nového jobu
+   zkontrolujte po dokončení Text log a dostupnost UUID pro ruční pokračování.
 
 Rollback: při ověřeném idle nastavte stejnou volbu zpět na `exec` a restartujte
 stejnou službu. Pro jednotlivé nové schválení lze vždy použít `--backend exec`.
@@ -789,3 +821,162 @@ a `workspace adopt` s testovacím `--config`, potom ověř
 4. V dalším testovacím Issue po schválení odvolej opt-in nebo uprav artefakt.
    `run-approved` nesmí převzít úlohu. Pro test skutečné aplikace použij nové
    testovací Issue, oddělený checkout a ruční schválení přesného obsahu.
+
+## Výběr runtime PROD a DEV
+
+Nový Queue config volí PROD. Stávající config bez obou nových polí nadále
+používá dosavadní discovery včetně volitelného `bridge_cli`. Pro přepínání
+doplň do stejného soukromého JSON tyto klíče vedle ostatních nastavení.
+
+```json
+{
+  "runtime_mode": "prod",
+  "runtime_paths": {
+    "prod": {
+      "bridge_cli": "/usr/bin/gpt2codex",
+      "queue_dir": "/usr/share/gpt2codex",
+      "gui": "/usr/bin/gpt2codex-gui"
+    },
+    "dev": {
+      "bridge_cli": "/absolute/build/bin/gpt2codex",
+      "queue_dir": "/absolute/checkout",
+      "gui": "/absolute/build/bin/gpt2codex-gui"
+    }
+  }
+}
+```
+
+Vybraná sada vyžaduje všechny tři absolutní cesty. Vynechaná sada `prod`
+použije uvedené instalační cesty. DEV vyžaduje vlastní sadu bez sdílených
+komponent s PROD. Python Worker
+a jeho moduly tvoří jednu sadu ve stejném adresáři. GUI načítá Qt moduly
+z příslušného build nebo instalačního adresáře. Chybějící build zablokuje
+přechod. V režimu s novými klíči vybírá Rust CLI sada runtime a starý klíč
+`bridge_cli` se v souboru zachovává pro případ návratu k legacy configu.
+
+Debian instaluje stabilní spouštěč do `/usr/share/gpt2codex`. Při jednorázovém
+přechodu uprav existující uživatelskou jednotku
+`gpt2codex-github-queue.service`, až je Worker nečinný a bez nejasného claimu.
+Zjisti původní jednotku příkazem:
+
+```sh
+systemctl --user show -p FragmentPath -p KillMode gpt2codex-github-queue.service
+```
+
+V téže jednotce nastav `KillMode=process`, aby zastavení Workeru ponechalo
+screen servery i již předané interaktivní relace běžet. Nahraď `ExecStart`
+následující hodnotou, se stávajícím pracovním kořenem, případnou volbou
+`--config` před `watch` a dosavadním explicitním intervalem. Ukázková
+jednotka je v Debian dokumentaci v adresáři `examples` a v
+`packaging/gpt2codex-github-queue.service.example`.
+
+```ini
+ExecStart=/usr/bin/python3 -E -s -B /usr/share/gpt2codex/gpt2codex_queue_runtime.py --repo-root /absolute/existing/queue-workspace watch --interval 20
+```
+
+`--repo-root` zůstává pracovní kořen se spravovanými `.tmp` a `.log`.
+Instalační adresář Pythonu zůstává samostatný. Bez parametru spouštěč použije
+`project_roots.gpt2codex`. Pokud jednotka používá jiný kořen, předávej stejný
+`--repo-root` i při spuštění GUI a CLI. Queue stále používá tentýž uživatelský
+stav. Pokud se prostředí desktopu a služby liší, nastav společný absolutní
+`registry_config` ve stávajícím Queue JSON.
+Při vynechání `--interval` je výchozí interval 20 s.
+
+```sh
+systemctl --user daemon-reload && systemctl --user show -p KillMode --value gpt2codex-github-queue.service
+```
+
+Až ověříš výsledek `process` a Worker je stále nečinný, spusť jeden řízený
+restart existující služby. Ověř nové spuštění přes `runtime-status`.
+
+```sh
+systemctl --user restart gpt2codex-github-queue.service
+python3 -E -s -B /usr/share/gpt2codex/gpt2codex_queue_runtime.py --repo-root /absolute/existing/queue-workspace queue runtime-status
+python3 -E -s -B /usr/share/gpt2codex/gpt2codex_queue_runtime.py --repo-root /absolute/existing/queue-workspace queue runtime-switch dev --revision REVIZE_Z_RUNTIME_STATUS
+python3 -E -s -B /usr/share/gpt2codex/gpt2codex_queue_runtime.py --repo-root /absolute/existing/queue-workspace gui
+```
+
+Queue Worker karta rozlišuje zvolený režim od právě běžící sady. Tlačítka
+PROD a DEV provedou stejnou kontrolu revize, zámku a stavu úloh jako CLI.
+Při aktivní, schválené nebo nejisté úloze se přechod odmítne. Po přechodu GUI
+otevře novou odpovídající variantu. Po CLI přechodu otevři GUI přes spouštěč
+nebo desktop položku. Pokud selže ověření startu, příkaz zkusí vrátit předchozí
+config a službu. Při hlášení neověřeného rollbacku zkontroluj žurnál
+uživatelské jednotky. Pokud přestavíš aktivní runtime na stejných cestách,
+Worker vyžaduje restart a stará schválení vyžadují nové místní schválení.
+
+### Aktivace PROD a návrat na DEV
+
+Po vydání ověř nečinnost Workeru přes `list-active` a `worker-ready`.
+Pozastav další schvalování a vyřeš případné nejasné claimy. Po instalaci
+ověřeného balíčku operátorem použij `runtime-status` přes stabilní spouštěč
+uvedený výše. Zkontroluj dostupnost kompletní sady PROD i sady DEV pro návrat.
+Při přechodu z 0.1.4 bez spouštěče nejprve použij popsanou migraci stávající
+uživatelské jednotky. Zachovej explicitní backend i ostatní nastavení. U
+jednotky se spouštěčem ověř `KillMode=process`.
+
+V kartě Queue Worker přepni na **PROD**. Přes CLI použij ve stejném spouštěči
+příkaz `queue runtime-switch prod --revision REVIZE_Z_RUNTIME_STATUS`.
+Potvrď přes `runtime-status`, že běží ověřená sada PROD, a otevři GUI přes
+spouštěč. Při návratu ověř nečinnost a dostupnost DEV znovu a použij **DEV**
+nebo `queue runtime-switch dev --revision REVIZE_Z_RUNTIME_STATUS` s čerstvou
+revizí. Pak ověř běžící DEV a otevři odpovídající GUI.
+
+Při volitelné kontrole po přepnutí spusť dvě syntetické úlohy v různých
+testovacích projektech. Během souběhu otevři a zavři Console v Konsole
+i QTermWidgetu. Ověř pokračování běhu a dostupný Text log po dokončení.
+Na testovacím Issue s povolenými přílohami ověř import a export jednoho
+textového dokumentu.
+
+## Publikace jednotlivých souborů
+
+Formát vstupu a pole `artifacts` popisuje [formát Issue](.ai/QUEUE_ISSUE_FORMAT.md).
+Pro existující lokální Queue Issue může operátor vybrat soubor přímo:
+
+```sh
+python3 -E -s -B /usr/share/gpt2codex/gpt2codex_queue_runtime.py --repo-root /absolute/existing/queue-workspace queue publish-artifact 123 .tmp/issue-123/report.md
+python3 -E -s -B /usr/share/gpt2codex/gpt2codex_queue_runtime.py --repo-root /absolute/existing/queue-workspace queue publish-artifacts 123
+```
+
+Druhý příkaz obnoví pouze publikaci z uloženého výběru. Pokud GitHub výslovně
+odmítl zápis, je možné publikaci zopakovat. Při nejistém výsledku se hledá
+stejný artifact a porovnává se autor, verze, velikost i hash. Při nejisté
+absenci se znovu neposílá. Queue GUI ukazuje stav publikace a otevírá příslušné
+Issue. Povolené relativní cesty vedou do registrovaného projektu nebo ověřených
+spravovaných `.tmp`, `.log` a `.patches`. Přenos podporuje jednotlivé
+textové soubory a odmítá symlinky v cestě k souboru, jiné Issue adresáře,
+Queue interní storage a soubory zakázané nativním profilem.
+
+Worker používá stávající přístup k témuž soukromému repozitáři. Preview API
+`X-GitHub-Api-Version: 2026-03-10` používá
+`POST /repos/{owner}/{repo}/issues/{N}/artifacts` s poli
+`type=generic`, `name`, `body`. Pro reconciliaci používá GET kolekce
+a `GET /repos/{owner}/{repo}/issues/{N}/artifacts/{artifact_number}` pro
+aktuální hodnotu i historii verzí. Limity 128 KiB na textový soubor a čtyři
+soubory jsou limity Workeru s rezervou pro UTF-8 a JSON. Příchozí patche mají
+nadále limit 40 KiB. Pokud preview není dostupné, chyba se zaznamená odděleně
+a krátký handoff pokračuje.
+
+### Jeden navazující hostitelský smoke
+
+Na registrovaném testovacím projektu s ověřeným spravovaným storage vytvoř
+nové soukromé Queue Issue pouze pro čtení bez žádosti o preapproval. V popisu
+nejprve vynech dokumenty, nech Worker načíst Issue jako pending. Z kořene
+toho projektu vytvoř neškodný Markdown přibližně 60 KiB. Příkazy níže
+předpokládají operátorem nastavenou proměnnou `QUEUE_SMOKE_ISSUE` s číslem
+tohoto Issue a `QUEUE_WORKSPACE` se stávajícím kořenem Workeru.
+
+```sh
+mkdir -p ".tmp/issue-${QUEUE_SMOKE_ISSUE}" && python3 -B -c 'from pathlib import Path; import sys; Path(sys.argv[1]).write_bytes(("# Queue smoke\n" + "Příliš žluťoučký kůň\n" * 2500).encode())' ".tmp/issue-${QUEUE_SMOKE_ISSUE}/smoke.md"
+wc -c ".tmp/issue-${QUEUE_SMOKE_ISSUE}/smoke.md" && sha256sum ".tmp/issue-${QUEUE_SMOKE_ISSUE}/smoke.md"
+python3 -E -s -B /usr/share/gpt2codex/gpt2codex_queue_runtime.py --repo-root "$QUEUE_WORKSPACE" queue publish-artifact "$QUEUE_SMOKE_ISSUE" ".tmp/issue-${QUEUE_SMOKE_ISSUE}/smoke.md"
+python3 -E -s -B /usr/share/gpt2codex/gpt2codex_queue_runtime.py --repo-root "$QUEUE_WORKSPACE" queue publish-artifacts "$QUEUE_SMOKE_ISSUE"
+```
+
+Porovnej SHA v komentáři s lokálním hashem a ověř, že retry nepřidal druhý
+artifact ani komentář. Nech ChatGPT načíst artifact podle Issue a jeho čísla.
+Pak použij tentýž artifact a hash v sekci `### Dokumenty` téhož pending Issue.
+Po novém pollu ověř dokument a proveď obvyklé místní schválení jedné úlohy
+pouze pro čtení. Zadání ať porovná SHA instalovaného souboru a vrátí prázdné
+pole `artifacts`. Ověř finální stav a shodu lokálního dokumentu. Smoke
+vyžaduje výslovný krok operátora, protože publikuje do skutečného Issue.

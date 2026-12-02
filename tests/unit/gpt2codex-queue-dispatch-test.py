@@ -448,11 +448,12 @@ class BackendGateTests(base.QueueTests):
         with mock.patch.dict(os.environ, {}, clear=False), \
                 mock.patch.object(screen, 'require_chatgpt'), \
                 mock.patch.object(screen.subprocess, 'Popen', return_value=child) as launch:
-            self.assertEqual(screen.runner(slot), 2)
+            self.assertEqual(screen.runner(slot), 0)
         self.assertEqual(launch.call_count, 1)
         result = screen.read(slot / 'result.json')
         self.assertEqual((result['thread_id'], result['turns_completed']), (thread, 1))
-        self.assertEqual(screen.read(slot / 'phase.json')['phase'], 'tui_failed')
+        self.assertFalse(result['automatic_resume'])
+        self.assertEqual(screen.read(slot / 'phase.json'), result)
         self.assertFalse((slot / 'resume.json').exists())
         # Exclusive runner marker still prevents a replay after gate removal.
         with self.assertRaises(FileExistsError):
@@ -460,6 +461,7 @@ class BackendGateTests(base.QueueTests):
 
     def test_new_backend_unavailable_before_any_remote_or_claim(self):
         self.cfg['execution_backend'] = 'project-screen'
+        self.cfg['project_screen_canary'] = False
         self.assertEqual(queue.execution_backend(self.cfg), 'project-screen')
         api = mock.Mock()
         before = self.store.load()
@@ -475,8 +477,10 @@ class BackendGateTests(base.QueueTests):
 
     def test_cli_gate_never_reads_token_or_uses_legacy_fallback(self):
         self.cfg['execution_backend'] = 'project-screen'
+        self.cfg['project_screen_canary'] = False
         with mock.patch.object(queue, 'load_config', return_value=self.cfg), \
                 mock.patch.object(queue, 'read_token') as token, \
+                mock.patch.object(queue, 'GitHub', side_effect=AssertionError('Network fixture was reached')), \
                 mock.patch.object(queue, 'run_exec') as execute:
             for args in (['watch'], ['run-approved'], ['approve', '1', 'a' * 12], ['check']):
                 with self.assertRaises(queue.QueueError):

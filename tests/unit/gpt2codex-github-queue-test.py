@@ -2,6 +2,7 @@
 """Offline queue regression tests. No real GitHub, Git, Codex, or sessions."""
 import base64
 import contextlib
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import importlib.util
 import io
@@ -17,6 +18,7 @@ _G2C_REPO = Path(__file__).resolve().parents[2]
 if str(_G2C_REPO) not in _g2c_sys.path:
     _g2c_sys.path.insert(0, str(_G2C_REPO))
 import tempfile
+import threading
 import tomllib
 import unittest
 from unittest import mock
@@ -86,6 +88,7 @@ class QueueTests(unittest.TestCase):
         self.bin.chmod(0o700)
         self.cfg = {
             "repository": "Pitriss/gpt2codex-queue",
+            "execution_backend": "exec",
             "allowed_authors": ["Pitriss"],
             "project_roots": {"kencoder": str(self.project)},
             "codex_bin": str(self.bin),
@@ -165,6 +168,128 @@ class QueueTests(unittest.TestCase):
             mock.call(['notify-send', '--app-name=g2c queue', 'Změna queue',
                        'Byla načtena úloha číslo 3 - [g2c] task 3'], timeout=5, check=False),
         ])
+
+    def test_watch_ingests_and_notifies_while_any_backend_is_busy(self):
+        other = self.root / 'other'
+        other.mkdir()
+        self.cfg['project_roots']['other'] = str(other)
+        self.enable_preapproval()
+        self.cfg['preapproved_projects']['kencoder']['sandbox'] = {'mode': 'read-only'}
+        for backend, parallel in (('exec', True), ('screen', True),
+                                  ('project-screen', True), ('project-screen', False)):
+            with self.subTest(backend=backend, parallel=parallel):
+                self.cfg.update(execution_backend=backend, project_parallel_canary=parallel,
+                                project_parallel_capacity=1)
+                api = FakeGitHub([self.marked_issue()])
+                entered = threading.Event()
+                finish = threading.Event()
+                inflight = {}
+                with self.store.lock():
+                    self.store.save({'version': 1, 'jobs': {}})
+
+                def run(_api, store, _cfg, number, actual):
+                    with store.lock():
+                        state = store.load()
+                        state['jobs'][str(number)]['status'] = 'running'
+                        store.save(state)
+                    self.assertEqual(actual, backend)
+                    entered.set()
+                    self.assertTrue(finish.wait(5))
+
+                with mock.patch.object(module, 'run_one', side_effect=run), \
+                        mock.patch.object(module, 'worker_event'), \
+                        mock.patch.object(module.shutil, 'which', return_value='/fixture/notify-send'), \
+                        mock.patch.object(module.subprocess, 'run') as notify, \
+                        ThreadPoolExecutor(max_workers=1) as pool:
+                    try:
+                        module.watch_poll(api, self.store, self.cfg, pool, inflight)
+                        self.assertTrue(entered.wait(2))
+                        api.values[2] = make_issue(number=2, project='other')
+                        api.values[3] = self.marked_issue(number=3)
+                        module.watch_poll(api, self.store, self.cfg, pool, inflight)
+                        self.assertEqual(self.job(2)['status'], 'pending')
+                        self.assertEqual(self.job(3)['status'], 'preapproved')
+                        self.assertEqual(len(inflight), 1)
+                        self.assertFalse(next(iter(inflight.values()))[1].done())
+                        self.assertIn('PREAPPROVED', notify.call_args.args[0][2])
+                        self.assertIn('číslo 2', notify.call_args_list[-2].args[0][3])
+                    finally:
+                        finish.set()
+
+    def test_exec_console_follows_bound_local_output_until_completion(self):
+        import gpt2codex_queue_screen as screen
+
+        api = FakeGitHub([make_issue()])
+        module.scan(api, self.store, self.cfg)
+        with self.store.lock():
+            state = self.store.load()
+            state['jobs']['1'].update(status='running', backend='exec')
+            self.store.save(state)
+        paths = [self.store.log_dir / f'issue-1.{label}.log' for label in ('stdout', 'stderr')]
+        with contextlib.ExitStack() as stack:
+            sources = [stack.enter_context(os.fdopen(os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY,
+                                                               0o600), 'wb')) for path in paths]
+            module.bind_exec_console(self.store, self.job(), sources)
+            snapshot = self.job()
+            received = []
+            output_ready = threading.Event()
+
+            def receive(text, *, newline):
+                received.append(text)
+                if len(received) == 2:
+                    output_ready.set()
+
+            with mock.patch.object(screen, 'show_console', side_effect=receive), \
+                    ThreadPoolExecutor(max_workers=1) as pool:
+                follow = pool.submit(module.follow_exec_console, self.store, snapshot)
+                try:
+                    for source, data in zip(sources, (b'local output\n', b'diagnostic\n')):
+                        source.write(data)
+                        source.flush()
+                    self.assertTrue(output_ready.wait(2))
+                finally:
+                    with self.store.lock():
+                        state = self.store.load()
+                        state['jobs']['1']['status'] = 'done'
+                        self.store.save(state)
+                with self.assertRaisesRegex(module.QueueError, 'skončilo'):
+                    follow.result(2)
+            self.assertCountEqual(received, ['local output\n', 'diagnostic\n'])
+            paths[0].rename(self.store.log_dir / 'prior-output.log')
+            os.close(os.open(paths[0], os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600))
+            with self.assertRaisesRegex(module.QueueError, 'Identita souboru'):
+                module.follow_exec_console(self.store, snapshot)
+
+    def test_poll_marks_edited_running_request_stale_without_closing_it(self):
+        api = FakeGitHub([make_issue()])
+        module.scan(api, self.store, self.cfg)
+        with mock.patch.object(module.sys.stdin, 'isatty', return_value=True), \
+                mock.patch('builtins.input', return_value='SCHVALUJI 1'):
+            module.approve(api, self.store, self.cfg, 1, self.job()['digest'][:12])
+
+        def finish(*_):
+            api.values[1] = make_issue(task='Edited during execution')
+            module.scan(api, self.store, self.cfg)
+            return 0
+
+        with mock.patch.object(module, 'run_exec', side_effect=finish):
+            self.assertEqual(module.run_one(api, self.store, self.cfg, 1), 0)
+        self.assertEqual(self.job()['status'], 'stale')
+        self.assertTrue(module.unresolved_claim(self.job()))
+        self.assertEqual(api.closed, [])
+        self.assertEqual(api.comments, [])
+
+    def test_publication_does_not_hold_scan_lock_or_overwrite_new_issue(self):
+        api = FakeGitHub([make_issue()])
+        module.scan(api, self.store, self.cfg)
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            with module.publication(self.store, 1) as (job, save):
+                job['local_publication_fixture'] = True
+                api.values[2] = make_issue(number=2)
+                self.assertEqual(pool.submit(module.scan, api, self.store, self.cfg).result(3), ['2'])
+                save()
+        self.assertTrue(self.job(1)['local_publication_fixture'])
+        self.assertEqual(self.job(2)['status'], 'pending')
 
     def test_state_ignores_codex_temporary_xdg_state_home(self):
         stable = self.root / ".local/state/gpt2codex/github-queue"
@@ -463,6 +588,9 @@ class QueueTests(unittest.TestCase):
                 module.scan(gh, self.store, self.cfg)
             self.assertEqual(self.job(number)['status'], 'preapproved')
             self.assertEqual(module.approved_backend(self.job(number)), backend)
+            changed_default = {**self.cfg, 'execution_backend': 'exec'}
+            self.assertTrue(module.preapproval_matches(changed_default, self.job(number)))
+            self.assertEqual(self.job(number)['backend'], backend)
             with self.assertRaises(module.QueueError):
                 module.run_one(gh, self.store, self.cfg, number, backend='exec')
 
@@ -1377,7 +1505,7 @@ class PatchAttachmentTests(unittest.TestCase):
         run.assert_not_called()
         self.assertFalse((self.target/'issue-1').exists())
 
-    def test_legacy_runner_refuses_resume_after_installed_bytes_change(self):
+    def test_legacy_runner_finishes_without_resume_after_installed_bytes_change(self):
         import gpt2codex_queue_screen as screen
 
         gh = self.fixture()
@@ -1405,9 +1533,11 @@ print(json.dumps({'type': 'turn.completed'}))
                      'workspace_binding': self.workspace_binding,
                      'patches': item['patches'], 'patch_binding': self.binding})
         with mock.patch.object(screen, 'require_chatgpt'):
-            self.assertEqual(screen.runner(slot), 2)
-        self.assertEqual(screen.read(slot / 'result.json')['exit_code'], 0)
-        self.assertEqual(screen.read(slot / 'phase.json')['phase'], 'tui_failed')
+            self.assertEqual(screen.runner(slot), 0)
+        result = screen.read(slot / 'result.json')
+        self.assertEqual(result['exit_code'], 0)
+        self.assertFalse(result['automatic_resume'])
+        self.assertEqual(screen.read(slot / 'phase.json'), result)
         self.assertFalse((slot / 'resume.json').exists())
 
     def test_patch_http_endpoints_version_bound_and_no_redirect(self):

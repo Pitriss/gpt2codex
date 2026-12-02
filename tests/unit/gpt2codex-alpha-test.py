@@ -53,6 +53,9 @@ class AlphaTests(unittest.TestCase):
             '.ai/templates/WORKSPACE_POLICY_V3.md', 'gpt2codex_queue_patches.py',
             'gpt2codex_queue_rules.py', 'tests/unit/gpt2codex-queue-rules-test.py',
             'tests/integration/gpt2codex-sandbox-profile-test.py',
+            'gpt2codex_queue_runtime.py', 'gpt2codex_queue_documents.py',
+            'tests/unit/gpt2codex-queue-runtime-test.py',
+            'packaging/gpt2codex-github-queue.service.example',
         } <= paths)
         self.assertIn('tools/diagnostics/gpt2codex-terminal-diagnostics.py', paths)
         self.assertIn('tools/maintenance/gpt2codex-project-cleanup.py', paths)
@@ -257,6 +260,7 @@ class AlphaTests(unittest.TestCase):
             shutil.copyfile('/bin/true',target)
         for name,data in {'usr/share/gpt2codex/backends.json':'{"konsole":true,"qtermwidget":true}',
                           'usr/share/doc/gpt2codex/gpt2codex-github-queue-README.md.gz':'fixture',
+                          'usr/share/doc/gpt2codex/examples/gpt2codex-github-queue.service.example':'fixture',
                           'usr/share/doc/gpt2codex/cargo-licenses/versions.json':'[]'}.items():
             target=package/name;target.parent.mkdir(parents=True,exist_ok=True);target.write_text(data)
         for name in ['gpt2codex-github-queue.py', *(

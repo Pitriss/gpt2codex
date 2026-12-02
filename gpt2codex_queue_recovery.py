@@ -7,7 +7,10 @@ unresolved Queue job. The existing per-project Queue execution lock is held by
 its caller for the entire preclaim and recovery sequence.
 """
 import re
+import signal
 import subprocess
+import time
+import uuid
 from pathlib import Path
 
 import gpt2codex_queue_project as project_backend
@@ -183,3 +186,80 @@ def ensure_anchor(store, cfg, item, root, proof, *, recheck=None):
     require(view['full_id'] == status['session_id'],
             'Prepared Queue anchor has wrong Rust screen identity')
     return view, anchor, event
+
+
+def late_project_result(store, job, slot, spec):
+    """Prove a terminal result from the specific project runner, without repair."""
+    require(all(spec.get(key) == job.get(claim) and spec.get(key) is not None
+                for key, claim in (('issue_id', 'id'), ('worker_host', 'worker_host'),
+                                   ('mode', 'mode'), ('number', 'number'),
+                                   ('project', 'project'), ('digest', 'digest'),
+                                   ('backend', 'backend')))
+            and spec.get('backend') == 'project-screen'
+            and spec.get('project_window_title') == slot.name,
+            'Slot lacks the exact Issue, digest, host or window binding')
+    result = slots.read(slot / 'result.json')
+    phase = slots.read(slot / 'phase.json')
+    require(isinstance(result, dict) and result == phase and result.get('phase') == 'turn_finished',
+            'Phase and terminal result differ')
+    code, finished, thread = (result.get(key) for key in ('exit_code', 'finished_at', 'thread_id'))
+    started, completed = result.get('turns_started'), result.get('turns_completed')
+    require(type(code) is int and -signal.NSIG < code <= 255
+            and type(started) is int and type(completed) is int
+            and 0 <= completed <= started <= 1
+            and (code != 0 or started == completed == 1 and thread is not None)
+            and thread == job.get('thread_id')
+            and (thread is not None or started == 0),
+            'Terminal result lacks the claim thread or has invalid turn counts')
+    if thread is not None:
+        require(isinstance(thread, str) and str(uuid.UUID(thread)) == thread,
+                'Invalid terminal thread UUID')
+    claimed, unknown = job.get('started_at'), job.get('finished_at')
+    now = int(time.time())
+    require(type(claimed) is type(unknown) is type(finished) is int
+            and 0 < claimed <= min(unknown, finished) <= max(unknown, finished) <= now,
+            'Result is stale or outside the claim timeline')
+    for filename in ('spec.json', 'window.json', 'runner.claim', 'phase.json', 'result.json'):
+        evidence = slots.private(slot / filename).stat()
+        earliest, latest = (finished, now) if filename in ('phase.json', 'result.json') else (claimed, finished)
+        require(evidence.st_nlink == 1 and earliest <= int(evidence.st_mtime) <= latest
+                and (filename != 'runner.claim' or evidence.st_size == 0),
+                'Stale or mismatched slot evidence: ' + filename)
+    window = slots.read(slot / 'window.json')
+    anchor = spec.get('project_anchor')
+    require(isinstance(anchor, dict) and type(anchor.get('number')) is int and anchor['number'] == 0
+            and isinstance(window, dict) and type(window.get('number')) is int
+            and window['number'] > 0, 'Missing project anchor or runner window binding')
+    view, runner = anchor.get('view'), window.get('runner')
+    require(isinstance(view, dict) and view.get('project') == job['project']
+            and view.get('root') == spec['cwd'] and type(view.get('pid')) is int
+            and view.get('full_id') == spec.get('project_session')
+            and view['full_id'] == f"{view['pid']}.g2c-{job['project']}"
+            and isinstance(runner, dict), 'Missing exact project screen generation')
+    server, anchor_process = view.get('generation'), anchor.get('generation')
+    socket_identity = view.get('socket')
+    require(isinstance(server, dict) and isinstance(anchor_process, dict)
+            and isinstance(socket_identity, list) and len(socket_identity) == 2
+            and all(type(value) is int and value >= 0 for value in socket_identity)
+            and isinstance(server.get('boot'), str)
+            and server.get('boot') == anchor_process.get('boot') == runner.get('boot')
+            and all(type(gen.get('ticks')) is int for gen in (server, anchor_process, runner))
+            and 0 < server['ticks'] <= anchor_process['ticks'] <= runner['ticks']
+            and len({view['pid'], anchor.get('pid'), runner.get('pid')}) == 3,
+            'Runner, screen and anchor generations disagree')
+    require(project_backend._old_process_gone(runner.get('pid'), runner),
+            'Recorded project runner is still alive')
+    if project_backend._old_process_gone(view['pid'], server):
+        require(project_backend._old_process_gone(anchor.get('pid'), anchor_process),
+                'Recorded project anchor is still alive')
+        directory = Path(view['directory'])
+        require(directory == project_backend._socket_directory(),
+                'Recorded screen socket directory differs')
+        try:
+            (directory / view['full_id']).lstat()
+        except FileNotFoundError:
+            return result
+        raise RecoveryRefused('Recorded screen socket still exists')
+    require(project_backend.anchor_ready(store, job['project'], spec['cwd']) == (view, anchor),
+            'Current screen or idle anchor differs from the claim')
+    return result

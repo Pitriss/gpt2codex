@@ -1,5 +1,6 @@
 // Optional QTermWidget6 backend. Qt6 UI itself does not link QTermWidget.
 #include "backend_interface.h"
+#include "queue_scrollback.h"
 #include "terminal_theme.h"
 #include <qtermwidget.h>
 #include <QEvent>
@@ -99,8 +100,10 @@ private:
             if (QString::fromLatin1(child->metaObject()->className()).endsWith(QStringLiteral("TerminalDisplay"))) {
                 if (viewport_ != child) {
                     if (viewport_) { viewport_->removeEventFilter(this); }
+                    delete queueScrollback_;
                     viewport_ = child;
                     viewport_->installEventFilter(this);
+                    queueScrollback_ = new g2c::QueueScrollback(this, child);
                 }
                 return;
             }
@@ -138,6 +141,7 @@ private:
     QPixmap source_;
     QTimer renderTimer_;
     QPointer<QWidget> viewport_;
+    QPointer<g2c::QueueScrollback> queueScrollback_;
     std::unique_ptr<QTemporaryDir> wallpaperDir_;
     QString previousGenerated_;
     quint64 generation_ = 0;

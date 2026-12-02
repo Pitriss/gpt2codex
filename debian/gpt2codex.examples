@@ -1,2 +1,3 @@
 .ai/examples/config.toml
 .ai/examples/projects
+packaging/gpt2codex-github-queue.service.example

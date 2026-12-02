@@ -52,11 +52,18 @@ def schema(item):
         'request_sha256': {'type': 'string', 'enum': [item['digest']]},
         'run_nonce': {'type': 'string', 'enum': [item['_handoff_nonce']]},
     })
+    if item.get('_artifact_report'):
+        properties['artifacts'] = {'type': 'array', 'items': text}
     return {'type': 'object', 'additionalProperties': False,
             'properties': properties, 'required': list(properties)}
 
 
 def instruction(item):
+    artifact_instruction = (
+        'Use artifacts for up to four explicitly authorized project-relative text files to publish. '
+        'Use an empty list if no files were requested for publication. Paths may point to existing '
+        'files in read-only tasks. Never select secrets, private configuration, or unrequested files.\n'
+        if item.get('_artifact_report') else '')
     return (
         '\nWORKER REPORT CONTRACT (not part of the issue task):\n'
         'Your final answer MUST be one JSON object matching the supplied output schema. '
@@ -76,7 +83,8 @@ def instruction(item):
         'Do not write a report file yourself: the CLI saves this final answer outside '
         'the model tool sandbox, including for read-only jobs. '
         'Preserve any separately required local historical handoff only if writes are authorized.\n'
-        f"issue={item['number']} request_sha256={item['digest']} run_nonce={item['_handoff_nonce']}\n"
+        + artifact_instruction
+        + f"issue={item['number']} request_sha256={item['digest']} run_nonce={item['_handoff_nonce']}\n"
     )
 
 
@@ -158,7 +166,7 @@ def render(job, report_path=None):
         if report_path is None:
             return fallback, 'missing_report'
         obj = read_report(report_path)
-        if not isinstance(obj, dict) or set(obj) != set(FIELDS) | {'issue', 'request_sha256', 'run_nonce'}:
+        if not isinstance(obj, dict) or set(obj) - {'artifacts'} != set(FIELDS) | {'issue', 'request_sha256', 'run_nonce'}:
             raise ReportRejected('schema')
         if (type(obj['issue']) is not int or obj['issue'] != job['number']
                 or obj['request_sha256'] != job['digest'] or obj['run_nonce'] != job['handoff_nonce']):

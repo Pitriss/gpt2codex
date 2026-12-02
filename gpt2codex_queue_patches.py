@@ -51,10 +51,12 @@ def _actor(actor, authors):
     return {'login': actor['login'], 'id': actor['id']}
 
 
-def fetch(api, cfg, item, ref):
+def fetch(api, cfg, item, ref, *, document_format=None):
     reference = ref['reference']
     kind, number = reference.split(':')
-    value = api.patch_source(item['number'], kind, int(number))
+    name_pattern, comment_pattern, limit = document_format or (NAME, COMMENT, MAX_PATCH)
+    source = api.document_source if document_format else api.patch_source
+    value = source(item['number'], kind, int(number))
     authors = {name.casefold() for name in cfg['allowed_authors']}
     if not isinstance(value, dict):
         raise PatchError('Invalid patch source response')
@@ -80,6 +82,11 @@ def fetch(api, cfg, item, ref):
         if _actor(latest.get('actor'), authors) != editor:
             raise PatchError('Artifact editor mismatch')
         source_id, updated = artifact.get('id'), artifact.get('updated_at')
+        if document_format and (type(artifact.get('number')) is not int
+                or version != 1 or actor != editor
+                or updated != artifact.get('created_at') or value.get('total_count') != 1
+                or value.get('has_next_page') is not False):
+            raise PatchError('Document artifact must have one immutable version')
     else:
         if (value.get('id') != int(number)
                 or not isinstance(value.get('issue_url'), str)
@@ -92,7 +99,7 @@ def fetch(api, cfg, item, ref):
         if not updated or updated != value.get('created_at'):
             raise PatchError('Edited patch comments are unsupported; use a new comment')
         body = value.get('body')
-        match = COMMENT.fullmatch(body) if isinstance(body, str) else None
+        match = comment_pattern.fullmatch(body) if isinstance(body, str) else None
         if not match:
             raise PatchError('Invalid patch comment format')
         name, encoded = match.groups()
@@ -103,10 +110,10 @@ def fetch(api, cfg, item, ref):
         if base64.b64encode(data).decode('ascii') != encoded:
             raise PatchError('Noncanonical base64 patch bytes')
         version = None
-    if (not isinstance(name, str) or not NAME.fullmatch(name)
+    if (not isinstance(name, str) or not name_pattern.fullmatch(name)
             or not isinstance(updated, str) or not TIMESTAMP.fullmatch(updated)
             or type(source_id) is not int or source_id <= 0
-            or not 0 < len(data) <= MAX_PATCH or b'\0' in data):
+            or not 0 < len(data) <= limit or b'\0' in data):
         raise PatchError('Invalid patch filename, metadata or size')
     digest = hashlib.sha256(data).hexdigest()
     if ref['expected_sha256'] and ref['expected_sha256'] != digest:
@@ -122,7 +129,7 @@ def storage_binding(cfg, item):
     import gpt2codex_queue_project as bridge
     import gpt2codex_queue_screen as slots
 
-    cli = cfg.get('bridge_cli') or shutil.which('gpt2codex')
+    cli = (cfg.get('_runtime') or {}).get('bridge_cli') or cfg.get('bridge_cli') or shutil.which('gpt2codex')
     if not cli:
         raise PatchError('Rust bridge CLI unavailable')
     config = bridge.registry_config(cfg)

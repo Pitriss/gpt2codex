@@ -131,8 +131,8 @@ class HandoffTests(base.QueueTests):
                 " p=Path(sys.argv[sys.argv.index('--output-last-message')+1])\n"
                 " if %r: p.unlink()\n"
                 " else: p.write_text(%r)\n"
-                "elif sys.argv[1]=='resume': assert sys.argv[-1]==%r\n"
-                % (thread, variant == 'missing', raw, thread))
+                "else: raise AssertionError('Unexpected Codex invocation')\n"
+                % (thread, variant == 'missing', raw))
             self.assertEqual(screen.runner(slot), 0)
             self.assertEqual(store.load()['jobs']['14']['thread_id'], thread)
             return slot
@@ -166,8 +166,10 @@ class HandoffTests(base.QueueTests):
         self.assertEqual({p.name for p in self.project.iterdir()}, {".tmp", ".log"})
         self.assertEqual(api.posts, 1)
         self.assertEqual(sum(body.startswith('G2C-QUEUE/1') for _, body in api.comments), 1)
-        self.assertEqual(screen.read(slot / 'resume.json')['thread_id'], thread)
-        self.assertFalse(screen.read(slot / 'resume.json')['prompt_supplied'])
+        result = screen.read(slot / 'result.json')
+        self.assertEqual(result['thread_id'], thread)
+        self.assertFalse(result['automatic_resume'])
+        self.assertFalse((slot / 'resume.json').exists())
 
     def handoff_job(self):
         return self.store.load()['jobs']['14']

@@ -2,6 +2,7 @@
 """Opt-in Queue backend for verified, idle Rust-managed project screens."""
 import os
 import contextlib
+import errno
 import fcntl
 import hashlib
 import json
@@ -29,6 +30,10 @@ class ProjectScreenError(RuntimeError):
 
 
 class ProjectBusy(ProjectScreenError):
+    pass
+
+
+class ScreenQueryUnavailable(ProjectScreenError):
     pass
 
 
@@ -97,8 +102,13 @@ def registered_metadata(cli, config, project, root, expected=None):
     return value
 
 
+def bridge_executable(cfg):
+    return ((cfg.get('_runtime') or {}).get('bridge_cli')
+            or cfg.get('bridge_cli') or shutil.which('gpt2codex'))
+
+
 def workspace_binding(cfg, project, root, *, cli_stamp=None):
-    cli = cfg.get('bridge_cli') or shutil.which('gpt2codex')
+    cli = bridge_executable(cfg)
     require(isinstance(cli, str) and Path(cli).is_absolute(), 'Rust bridge CLI unavailable')
     config = str(registry_config(cfg))
     with pinned_executable(cli, cli_stamp) as pinned:
@@ -157,7 +167,7 @@ def registry_lease(config):
 
 
 def preclaim(cfg, project, root, codex):
-    cli = cfg.get('bridge_cli') or shutil.which('gpt2codex')
+    cli = bridge_executable(cfg)
     require(isinstance(cli, str) and Path(cli).is_absolute(),
             'Rust bridge CLI unavailable; set bridge_cli')
     config = registry_config(cfg)
@@ -250,6 +260,9 @@ def session(project, root):
     # A second registry read closes the read-then-connect identity race.
     require(slots.read(record_path) == record and slots.generation(pid) == gen,
             'Project screen changed during verification')
+    after = socket_path.lstat()
+    require((after.st_dev, after.st_ino) == (st.st_dev, st.st_ino),
+            'Project screen socket changed during verification')
     return {'project': project, 'root': str(root), 'pid': pid, 'generation': gen,
             'full_id': record['full_id'], 'socket': [st.st_dev, st.st_ino],
             'directory': str(directory)}
@@ -267,15 +280,20 @@ def _screen(view, arguments):
     completed = subprocess.run(['/usr/bin/screen', '-S', view['full_id'], *arguments],
                                cwd=view['root'], env=env, stdin=subprocess.DEVNULL,
                                capture_output=True, timeout=6, check=False)
+    if arguments[0] == '-Q':
+        _recheck(view)
+        if completed.returncode:
+            raise ScreenQueryUnavailable('Scoped screen query unavailable')
     require(completed.returncode == 0, 'Scoped screen command rejected')
     require(len(completed.stdout) <= 4096, 'Screen response oversized')
-    _recheck(view)
     return completed.stdout.decode('utf-8', 'strict').strip()
 
 
 def windows(view):
     output = _screen(view, ['-Q', 'windows', '%n:%t '])
     values = output.split()
+    if not values:
+        raise ScreenQueryUnavailable('Empty screen window inventory')
     require(len(values) <= 32 and all(WINDOW_RE.fullmatch(v) for v in values)
             and len({v.split(':')[0] for v in values}) == len(values),
             'Unverified GNU screen window inventory')
@@ -506,39 +524,72 @@ def launch(store, item, codex, root, prompt, env=None):
     spec.update(project_session=view['full_id'], project_window_title=title,
                 project_anchor=anchor)
     slots.write(slot / 'spec.json', spec)
-    _screen(view, ['-X', 'screen', '-t', title, sys.executable, '-B',
+    _screen(view, ['-X', 'screen', '-t', title, sys.executable, '-E', '-s', '-B',
                    str(Path(slots.__file__).resolve()), '--repo-root',
                    str(store.log_dir.parent.parent), 'project-runner', slot.name])
     # Never resubmit this command, even if the runner did not start: the claim
     # and slot have already been committed to durable local state.
     deadline = time.monotonic() + 8
+    observation = Observation(slot)
     while time.monotonic() < deadline:
         if (slot / 'runner.claim').exists() or (slot / 'result.json').exists():
             return slot, view, anchor, title
-        _recheck(view)
+        observation.check(_recheck, view)
         time.sleep(0.05)
     raise ProjectScreenError('Project runner startup unknown; no replay')
 
 
+class Observation:
+    """Retry transport/procfs availability only. Identity mismatches propagate."""
+    RETRY_ERRNOS = frozenset((errno.EAGAIN, errno.ECONNABORTED, errno.ECONNREFUSED,
+                              errno.ECONNRESET, errno.EINTR, errno.ENOENT, errno.EPIPE,
+                              errno.ESRCH, errno.ETIMEDOUT))
+
+    def __init__(self, slot):
+        self.slot = slot.name
+        self.unavailable = False
+
+    def check(self, operation, *args):
+        try:
+            verified = operation(*args)
+        except (ScreenQueryUnavailable, subprocess.TimeoutExpired, OSError) as exc:
+            if isinstance(exc, OSError) and not isinstance(exc, TimeoutError) and exc.errno not in self.RETRY_ERRNOS:
+                raise
+            if not self.unavailable:
+                detail = errno.errorcode.get(getattr(exc, 'errno', None), type(exc).__name__)
+                print(f'QUEUE_SCREEN {self.slot}: observation unavailable ({detail}); waiting',
+                      file=sys.stderr, flush=True)
+            self.unavailable = True
+            return False
+        self.unavailable = False
+        return verified is not False
+
+
+def _closed_window(view, anchor, title):
+    current = windows(view)
+    if any(w.endswith(':' + title) for w in current):
+        return False
+    expected_anchor = f"{anchor['number']}:{ANCHOR_TITLE}"
+    require(expected_anchor in current and slots.generation(anchor['pid']) == anchor['generation'],
+            'Project anchor identity changed after job window closed')
+    return current == [expected_anchor] and _children(view['pid']) == [anchor['pid']]
+
+
 def wait_turn(slot, view, anchor, title):
     deadline = time.monotonic() + 3660
+    observation = Observation(slot)
     while time.monotonic() < deadline:
         if (slot / 'result.json').exists():
             result = slots.read(slot / 'result.json')
             require(result.get('phase') == 'turn_finished', 'Project result identity invalid')
             # The runner writes the result before exiting; wait for only its
             # own screen window to disappear and the anchor to remain.
-            for _ in range(200):
-                current = windows(view)
-                if not any(w.endswith(':' + title) for w in current):
-                    expected_anchor = f"{anchor['number']}:{ANCHOR_TITLE}"
-                    require(current == [expected_anchor]
-                            and slots.generation(anchor['pid']) == anchor['generation']
-                            and _children(view['pid']) == [anchor['pid']],
-                            'Project window closed but workspace is not exclusively idle')
+            close_deadline = min(deadline, time.monotonic() + 10)
+            while time.monotonic() < close_deadline:
+                if observation.check(_closed_window, view, anchor, title):
                     return result
                 time.sleep(0.05)
-            raise ProjectScreenError('Project runner completed but job window still alive')
-        _recheck(view)
+            raise ProjectScreenError('Project result recorded but exclusive idle state unverified')
+        observation.check(_recheck, view)
         time.sleep(0.2)
     raise ProjectScreenError('Project result unknown after timeout; no replay')

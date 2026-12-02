@@ -5,7 +5,7 @@ An issue is only a REQUEST. Execution requires digest-bound local approval:
 interactive by default, or an explicitly configured per-project preapproval.
 Tasks run via a separate non-interactive Codex process.
 
-With the project-screen canary enabled, valid manual and preapproved jobs
+With the default project-screen backend, valid manual and preapproved jobs
 prepare a registered project's idle anchor before claim. The Worker reuses a
 ready anchor, records an independently verified anchor-only screen, or asks
 the current Rust bridge to start one. Recovery archives only a verified dead
@@ -25,6 +25,7 @@ TMPDIR="$PWD/.tmp" python3 -B tests/unit/gpt2codex-project-canary-test.py Canary
 """
 import argparse
 import contextlib
+import copy
 from concurrent.futures import ThreadPoolExecutor
 import fcntl
 import hashlib
@@ -49,6 +50,8 @@ import gpt2codex_queue_handoff as handoff
 import gpt2codex_queue_dispatch as dispatch
 import gpt2codex_queue_patches as patches
 import gpt2codex_queue_rules as rules
+import gpt2codex_queue_runtime as runtime
+import gpt2codex_queue_documents as documents
 from gpt2codex_queue_codex import (codex_options, git_check_options, legacy_write_options,
                                    normalize_sandbox, sandbox_allows_mode, sandbox_snapshot)
 
@@ -68,6 +71,7 @@ FORM_RE = re.compile(
     r"### (?:Rezim|Re\u017eim)\s*\n\s*([^\n]+)\s*\n+"
     r"(?:### (?:Schvaleni|Schv\u00e1len\u00ed)\s*\n\s*(preapproved)\s*\n+)?"
     r"(?:### (?:Prilohy|Přílohy)[ \t]*\n([\s\S]*?)\n)?"
+    r"(?:### Dokumenty[ \t]*\n([\s\S]*?)\n)?"
     r"### (?:Zadani|Zad\u00e1n\u00ed)\s*\n([\s\S]*)\Z"
 )
 
@@ -78,6 +82,11 @@ class QueueError(Exception):
 
 class PostRejected(QueueError):
     """GitHub explicitly rejected a write; safe to retry publication only."""
+
+
+class ArtifactPreviewUnavailable(QueueError):
+    """Sanitized detail for the unavailable preview endpoint."""
+
 
 
 def secure_private_file(path, max_size=64 * 1024):
@@ -118,7 +127,9 @@ def config_default(repo):
         "version": VERSION,
         "repository": repo,
         "worker_hostname": socket.gethostname(),
-        "execution_backend": "exec",
+        "execution_backend": "project-screen",
+        "runtime_mode": "prod",
+        "runtime_paths": {"prod": dict(runtime.PROD)},
         "allowed_authors": ["Pitriss"],
         "token_file": str(Path.home() / ".config/gpt2codex/github-queue.token"),
         "codex_bin": str(Path.home() / ".local/bin/codex"),
@@ -167,10 +178,8 @@ def decode_config(raw):
         raise QueueError('project_screen_canary must be boolean')
     if 'project_parallel_canary' in cfg and type(cfg['project_parallel_canary']) is not bool:
         raise QueueError('project_parallel_canary must be boolean')
-    if cfg.get('project_parallel_canary') is True and cfg.get('project_screen_canary') is not True:
-        raise QueueError('Parallel canary requires project_screen_canary=true')
     parallel_capacity(cfg)
-    if '_preapproval_config_path' in cfg:
+    if {'_preapproval_config_path', '_runtime'} & cfg.keys():
         raise QueueError('Reserved runtime config key')
     validate_preapproved_projects(cfg)
     opt_in = cfg.get('patch_attachments_projects', {})
@@ -184,7 +193,30 @@ def load_config(filename):
     return decode_config(secure_private_file(filename).read_bytes())
 
 
-POLICY_KEYS = {'preapproved_projects', 'patch_attachments_projects', '_preapproval_config_path'}
+POLICY_KEYS = {'preapproved_projects', 'patch_attachments_projects',
+               '_preapproval_config_path', '_runtime'}
+
+
+def bind_runtime(cfg, *, require_local=True):
+    try:
+        selected = runtime.selection(cfg)
+    except runtime.RuntimeError as exc:
+        raise QueueError(str(exc)) from None
+    if selected and require_local and Path(__file__).resolve().parent != Path(selected['queue_dir']):
+        raise QueueError('Wrong Queue runtime; use the stable launcher or reopen the selected GUI')
+    return {**cfg, '_runtime': selected} if selected else cfg
+
+
+def same_runtime(cfg, job):
+    return job.get('runtime_generation') == (cfg.get('_runtime') or {}).get('generation')
+
+
+def bind_approval(cfg, job):
+    if cfg.get('_runtime'):
+        job['runtime_generation'] = cfg['_runtime']['generation']
+    else:
+        job.pop('runtime_generation', None)
+
 
 
 def current_policy(cfg):
@@ -193,6 +225,10 @@ def current_policy(cfg):
     if ({k: v for k, v in current.items() if k not in POLICY_KEYS}
             != {k: v for k, v in cfg.items() if k not in POLICY_KEYS}):
         raise QueueError('Static queue configuration changed; reload the Worker')
+    if cfg.get('_runtime'):
+        current = bind_runtime(current)
+        if current['_runtime'] != cfg['_runtime']:
+            raise QueueError('Runtime build changed; restart the selected Worker and renew approval')
     return current
 
 
@@ -246,30 +282,77 @@ def patch_permission_settings(filename, project, setting=None, revision=None):
     return permission_settings(filename, project, setting, revision, patch_only=True)
 
 
+def config_identity(info):
+    return (info.st_dev, info.st_ino, info.st_mode, info.st_uid, info.st_gid,
+            info.st_mtime_ns, info.st_size)
+
+def config_snapshot(source):
+    with os.fdopen(os.open(source, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), 'rb') as stream:
+        before = os.fstat(stream.fileno())
+        if (not stat.S_ISREG(before.st_mode) or before.st_uid != os.getuid()
+                or before.st_mode & 0o077 or before.st_size > 65536):
+            raise QueueError('Invalid private queue config')
+        raw = stream.read(65537)
+        after = os.fstat(stream.fileno())
+        if (config_identity(before) != config_identity(after) or before.st_ctime_ns != after.st_ctime_ns
+                or len(raw) > 65536):
+            raise PermissionConflict('Queue config changed while reading')
+        return raw, before
+
+def replace_config(path, directory, raw, before, replacement):
+    fd, staged = tempfile.mkstemp(dir=path.parent, prefix='.queue-config-')
+    keep_staged = False
+    try:
+        with os.fdopen(fd, 'wb') as stream:
+            if os.fstat(stream.fileno()).st_gid != before.st_gid:
+                os.fchown(stream.fileno(), -1, before.st_gid)
+            os.fchmod(stream.fileno(), stat.S_IMODE(before.st_mode))
+            stream.write(replacement)
+            stream.flush()
+            os.fsync(stream.fileno())
+            staged_info = os.fstat(stream.fileno())
+        latest, info = config_snapshot(path)
+        if (latest != raw or config_identity(info) != config_identity(before)
+                or info.st_ctime_ns != before.st_ctime_ns):
+            raise PermissionConflict('Queue config changed while saving')
+        exchange_policy_files(staged, path)
+        try:
+            try:
+                displaced, info = config_snapshot(staged)
+            except (OSError, QueueError):
+                raise PermissionConflict('Queue config changed while saving') from None
+            # Linux can update ctime during exchange. Compare the
+            # remaining metadata and the complete displaced content.
+            if displaced != raw or config_identity(info) != config_identity(before):
+                raise PermissionConflict('Queue config changed while saving')
+            os.fsync(directory)
+        except (OSError, PermissionConflict):
+            try:
+                if config_identity(path.lstat()) != config_identity(staged_info):
+                    raise PermissionConflict('Queue config edited during rollback')
+                exchange_policy_files(staged, path)
+                if config_identity(Path(staged).lstat()) != config_identity(staged_info):
+                    raise PermissionConflict('Queue config edited during rollback')
+                os.fsync(directory)
+            except (OSError, PermissionConflict):
+                keep_staged = True
+                raise PermissionRecoveryRequired(
+                    'Queue config changed or storage failed during rollback; inspect the private staged copy'
+                ) from None
+            raise
+    finally:
+        if not keep_staged:
+            Path(staged).unlink(missing_ok=True)
+
+
 def permission_settings(filename, project, setting, revision, *, patch_only):
     from gpt2codex_queue_project import registry_config, registered_metadata
 
     path = Path(filename).expanduser()
     with policy_lease(path, exclusive=setting is not None) as directory:
-        def identity(info):
-            return (info.st_dev, info.st_ino, info.st_mode, info.st_uid, info.st_gid,
-                    info.st_mtime_ns, info.st_size)
-
-        def snapshot(source):
-            with os.fdopen(os.open(source, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), 'rb') as stream:
-                before = os.fstat(stream.fileno())
-                if (not stat.S_ISREG(before.st_mode) or before.st_uid != os.getuid()
-                        or before.st_mode & 0o077 or before.st_size > 65536):
-                    raise QueueError('Invalid private queue config')
-                raw = stream.read(65537)
-                after = os.fstat(stream.fileno())
-                if (identity(before) != identity(after) or before.st_ctime_ns != after.st_ctime_ns
-                        or len(raw) > 65536):
-                    raise PermissionConflict('Queue config changed while reading')
-                return raw, before
-
-        raw, before = snapshot(path)
+        raw, before = config_snapshot(path)
         cfg = decode_config(raw)
+        selected = bind_runtime(cfg)
         stamp = hashlib.sha256(raw).hexdigest()
         if project not in cfg['project_roots']:
             raise QueueError('Project is outside the queue allowlist')
@@ -296,7 +379,7 @@ def permission_settings(filename, project, setting, revision, *, patch_only):
                     return {'preapproval': preapproval, 'patch': patch, 'sandbox': sandbox, 'revision': stamp}
             if ((wanted_patch and (patch_only or not patch))
                     or (wanted_preapproval and not preapproval)):
-                cli = cfg.get('bridge_cli') or shutil.which('gpt2codex')
+                cli = (selected.get('_runtime') or {}).get('bridge_cli') or cfg.get('bridge_cli') or shutil.which('gpt2codex')
                 if not cli:
                     raise QueueError('Rust bridge CLI unavailable')
                 try:
@@ -314,49 +397,7 @@ def permission_settings(filename, project, setting, revision, *, patch_only):
             if len(replacement) > 65536:
                 raise QueueError('Updated queue config would exceed its size limit')
             decode_config(replacement)
-            fd, staged = tempfile.mkstemp(dir=path.parent, prefix='.queue-config-')
-            keep_staged = False
-            try:
-                with os.fdopen(fd, 'wb') as stream:
-                    if os.fstat(stream.fileno()).st_gid != before.st_gid:
-                        os.fchown(stream.fileno(), -1, before.st_gid)
-                    os.fchmod(stream.fileno(), stat.S_IMODE(before.st_mode))
-                    stream.write(replacement)
-                    stream.flush()
-                    os.fsync(stream.fileno())
-                    staged_info = os.fstat(stream.fileno())
-                latest, info = snapshot(path)
-                if (latest != raw or identity(info) != identity(before)
-                        or info.st_ctime_ns != before.st_ctime_ns):
-                    raise PermissionConflict('Queue config changed while saving')
-                exchange_policy_files(staged, path)
-                try:
-                    try:
-                        displaced, info = snapshot(staged)
-                    except (OSError, QueueError):
-                        raise PermissionConflict('Queue config changed while saving') from None
-                    # Linux can update ctime during exchange. Compare the
-                    # remaining metadata and the complete displaced content.
-                    if displaced != raw or identity(info) != identity(before):
-                        raise PermissionConflict('Queue config changed while saving')
-                    os.fsync(directory)
-                except (OSError, PermissionConflict):
-                    try:
-                        if identity(path.lstat()) != identity(staged_info):
-                            raise PermissionConflict('Queue config edited during rollback')
-                        exchange_policy_files(staged, path)
-                        if identity(Path(staged).lstat()) != identity(staged_info):
-                            raise PermissionConflict('Queue config edited during rollback')
-                        os.fsync(directory)
-                    except (OSError, PermissionConflict):
-                        keep_staged = True
-                        raise PermissionRecoveryRequired(
-                            'Queue config changed or storage failed during rollback; inspect the private staged copy'
-                        ) from None
-                    raise
-            finally:
-                if not keep_staged:
-                    Path(staged).unlink(missing_ok=True)
+            replace_config(path, directory, raw, before, replacement)
             stamp = hashlib.sha256(replacement).hexdigest()
             preapproval, patch, sandbox = wanted_preapproval, wanted_patch, wanted_sandbox
         if patch_only:
@@ -388,9 +429,9 @@ def managed_storage(cfg, item, root):
         raise QueueError(f'Managed Queue storage validation failed: {exc}') from None
 
 
-def preapproval_snapshot(cfg, item, *, report_storage_error=False):
+def preapproval_snapshot(cfg, item, *, backend=None, report_storage_error=False):
     """Only the local, current policy may grant preapproval. Never trust task text."""
-    if item.get('preapproved_requested') is not True:
+    if item.get('document_block') or item.get('preapproved_requested') is not True:
         return None
     try:
         path = cfg.get('_preapproval_config_path')
@@ -427,7 +468,8 @@ def preapproval_snapshot(cfg, item, *, report_storage_error=False):
         root = secure_project_dir(current['project_roots'][project])
         snapshot = {'project': project, 'root': root,
                     'id': item['id'], 'digest': item['digest'], 'mode': item['mode'],
-                    'backend': execution_backend(current), 'worker_host': current['worker_hostname'],
+                    'backend': backend if backend is not None else execution_backend(current),
+                    'worker_host': current['worker_hostname'],
                     'codex_bin': current['codex_bin'], 'sandbox': sandbox}
     except (QueueError, OSError, ValueError, RuntimeError, TypeError, KeyError, AttributeError):
         # Missing, invalid or changed local configuration never authorizes a task.
@@ -445,22 +487,25 @@ def preapproval_snapshot(cfg, item, *, report_storage_error=False):
 def preapproval_matches(cfg, job, *, report_storage_error=False):
     if job.get('status') != 'preapproved':
         return 'preapproval' not in job
-    snapshot = preapproval_snapshot(cfg, job, report_storage_error=report_storage_error)
-    return (snapshot is not None and job.get('preapproval') == snapshot
+    backend = job.get('backend')
+    if backend not in ('exec', 'screen', 'project-screen'):
+        return False
+    snapshot = preapproval_snapshot(cfg, job, backend=backend, report_storage_error=report_storage_error)
+    return (same_runtime(cfg, job) and snapshot is not None and job.get('preapproval') == snapshot
             and job.get('backend') == snapshot['backend']
             and job.get('worker_host') == snapshot['worker_host'])
 
 
 def revoke_preapproval(job):
     job['status'] = 'pending'
-    for key in ('preapproval', 'workspace_binding', 'backend', 'worker_host', 'block'):
+    for key in ('preapproval', 'runtime_generation', 'workspace_binding', 'backend', 'worker_host', 'block'):
         job.pop(key, None)
 
 
 def parallel_capacity(cfg):
     value = cfg.get('project_parallel_capacity', 2)
-    if type(value) is not int or not 1 <= value <= 4:
-        raise QueueError('project_parallel_capacity must be integer 1..4')
+    if type(value) is not int or value < 1:
+        raise QueueError('project_parallel_capacity must be a positive integer')
     return value
 
 
@@ -469,7 +514,7 @@ def parallel_enabled(cfg):
 
 
 def execution_backend(cfg):
-    value = cfg.get("execution_backend", "exec")
+    value = cfg.get("execution_backend", "project-screen")
     if value not in ("exec", "screen", "project-screen"):
         raise QueueError("execution_backend must be exec, screen or project-screen")
     return value
@@ -477,13 +522,10 @@ def execution_backend(cfg):
 
 def require_runnable_backend(backend, cfg=None):
     if backend == "project-screen":
-        # Deliberate local canary: requires an extra explicit private setting,
-        # a registered project and a verified non-Codex anchor.
-        # This is NOT the still-disabled Rust production supervisor.
-        if cfg is None or cfg.get("project_screen_canary") is not True:
-            raise QueueError("project-screen canary not enabled in private config")
+        if cfg is not None and cfg.get("project_screen_canary") is False:
+            raise QueueError("project-screen explicitly disabled in private config")
         if not Path('/usr/bin/screen').is_file():
-            raise QueueError("GNU screen unavailable for project canary")
+            raise QueueError("GNU screen unavailable for project-screen")
     elif backend not in ("exec", "screen"):
         raise QueueError("Unknown execution backend")
     try:
@@ -540,7 +582,7 @@ class GitHub:
         headers = {
             "Accept": "application/vnd.github+json",
             "Authorization": f"Bearer {self.token}",
-            "X-GitHub-Api-Version": "2026-03-10" if patch_kind == "artifact" else "2022-11-28",
+            "X-GitHub-Api-Version": "2026-03-10" if patch_kind in ('artifact', 'document-artifact') else "2022-11-28",
             "User-Agent": "gpt2codex-github-queue/1",
         }
         data = None
@@ -551,7 +593,7 @@ class GitHub:
         try:
             if patch_kind:
                 open_response = urllib.request.build_opener(NoRedirect()).open
-                limit = patches.MAX_SOURCE_RESPONSE
+                limit = MAX_RESPONSE if patch_kind.startswith('document-') else patches.MAX_SOURCE_RESPONSE
             else:
                 open_response = urllib.request.urlopen
                 limit = MAX_RESPONSE
@@ -561,6 +603,11 @@ class GitHub:
                     raise QueueError("GitHub response too large")
                 return json.loads(raw) if raw else None
         except urllib.error.HTTPError as exc:
+            if patch_kind and patch_kind.startswith('document-'):
+                message = f'Issue Artifact or document preview unavailable (HTTP {exc.code})'
+                if method == 'POST' and exc.code in (400, 401, 403, 404, 405, 410, 422, 429):
+                    raise PostRejected(message) from None
+                raise ArtifactPreviewUnavailable(message) from None
             if patch_kind:
                 hint = ('; Issue Artifacts preview may be unavailable' if patch_kind == 'artifact'
                         and exc.code in (404, 410, 503) else '')
@@ -600,6 +647,31 @@ class GitHub:
         else:
             raise QueueError('Unknown GitHub patch source')
         return self.request('GET', f'/repos/{self.repo}{path}', patch_kind=kind)
+
+    def document_source(self, issue, kind, number):
+        if kind == 'artifact':
+            return self.request('GET', f'/repos/{self.repo}/issues/{issue}/artifacts/{number}?per_page=1',
+                                patch_kind='document-artifact')
+        if kind == 'comment':
+            return self.request('GET', f'/repos/{self.repo}/issues/comments/{number}',
+                                patch_kind='document-comment')
+        raise QueueError('Unknown document source')
+
+    def issue_artifacts(self, number):
+        for page in range(1, 101):
+            rows = self.request('GET', f'/repos/{self.repo}/issues/{number}/artifacts?per_page=4&page={page}',
+                                patch_kind='document-artifact')
+            if not isinstance(rows, list) or len(rows) > 4:
+                raise ArtifactPreviewUnavailable('Issue Artifact list invalid or preview unavailable')
+            yield from rows
+            if len(rows) < 4:
+                return
+        raise QueueError('Issue Artifact pagination cap reached')
+
+    def post_artifact(self, number, name, body):
+        return self.request('POST', f'/repos/{self.repo}/issues/{number}/artifacts',
+                            {'type': 'generic', 'name': name, 'body': body},
+                            patch_kind='document-artifact')
 
     def comment(self, number, body):
         self.request("POST", f"/repos/{self.repo}/issues/{number}/comments", {"body": body})
@@ -642,7 +714,7 @@ def parse_issue(issue, cfg):
     match = FORM_RE.fullmatch(text.strip() + "\n")
     if not match:
         return None
-    project, mode, approval, manifest, task = match.groups()
+    project, mode, approval, manifest, docs, task = match.groups()
     project, mode, task = project.strip(), mode.strip(), task.strip()
     if project not in cfg["project_roots"] or mode not in ("read-only", "workspace-write"):
         return None
@@ -658,7 +730,7 @@ def parse_issue(issue, cfg):
     digest = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
     item = {"number": number, "id": issue_id, "title": issue["title"],
             "author": login, "project": project, "mode": mode,
-            "task": task, "digest": digest}
+            "task": task, "digest": digest, "request_body_digest": digest}
     if approval == 'preapproved':
         item['preapproved_requested'] = True
     if manifest is not None:
@@ -667,21 +739,32 @@ def parse_issue(issue, cfg):
         except patches.PatchError as exc:
             item['patch_refs'] = []
             item['patch_block'] = str(exc)
+    if docs is not None:
+        try:
+            item['document_refs'] = documents.parse_manifest(docs.strip('\r\n'))
+        except documents.DocumentError as exc:
+            item['document_refs'] = []
+            item['document_block'] = str(exc)
     return item
 
 
 def remote_item(api, issue, cfg, *, keep_blocked=False):
     item = parse_issue(issue, cfg)
-    if not item or 'patch_refs' not in item:
-        return item
+    if not item:
+        return None
+    if 'patch_refs' in item:
+        resolve_patches(api, issue, cfg, item, keep_blocked)
+    if 'document_refs' in item:
+        resolve_documents(api, issue, cfg, item, keep_blocked)
+    return item
+
+
+def resolve_patches(api, issue, cfg, item, keep_blocked):
     try:
         if 'patch_block' in item:
             raise QueueError(item['patch_block'])
         require_patch_permission(cfg, item)
-        if (getattr(api, 'repo', cfg['repository']).casefold() != cfg['repository'].casefold()
-                or str(issue.get('repository_url', '')).casefold() !=
-                f"{API}/repos/{cfg['repository']}".casefold()):
-            raise QueueError('Attachment issue is outside the configured queue repository')
+        require_attachment_repository(api, issue, cfg)
         binding = patches.storage_binding(cfg, item)
         metadata, payloads = [], []
         for ref in item['patch_refs']:
@@ -704,7 +787,50 @@ def remote_item(api, issue, cfg, *, keep_blocked=False):
         if not keep_blocked:
             raise QueueError(reason) from None
         item['patch_block'] = reason
-    return item
+
+
+
+def require_attachment_repository(api, issue, cfg):
+    if (getattr(api, 'repo', cfg['repository']).casefold() != cfg['repository'].casefold()
+            or str(issue.get('repository_url', '')).casefold() !=
+            f"{API}/repos/{cfg['repository']}".casefold()):
+        raise QueueError('Attachment issue is outside the configured queue repository')
+
+
+def resolve_documents(api, issue, cfg, item, keep_blocked):
+    try:
+        if 'document_block' in item:
+            raise QueueError(item['document_block'])
+        require_attachment_repository(api, issue, cfg)
+        root = secure_project_dir(cfg['project_roots'][item['project']])
+        binding = managed_storage(cfg, item, root)
+        metadata, payloads, names = [], [], set()
+        for ref in item['document_refs']:
+            meta, content = documents.fetch(api, cfg, item, ref)
+            key = meta['name'].casefold()
+            if key in names:
+                raise QueueError('Duplicate document filename')
+            names.add(key)
+            metadata.append(meta)
+            payloads.append(content)
+        item['documents'] = metadata
+        item['_document_payloads'] = payloads
+        item['_document_binding'] = binding
+        item['digest'] = hashlib.sha256(json.dumps(
+            [item['digest'], binding, metadata], sort_keys=True, separators=(',', ':')
+        ).encode('utf-8')).hexdigest()
+    except (QueueError, documents.DocumentError, OSError, RuntimeError,
+            ValueError, subprocess.SubprocessError) as exc:
+        reason = (str(exc) if isinstance(exc, (QueueError, documents.DocumentError))
+                  else 'Document source or managed storage unavailable')
+        if not keep_blocked:
+            raise QueueError(reason) from None
+        item['document_block'] = reason
+
+
+def attachment_request(item):
+    return 'patch_refs' in item or 'document_refs' in item
+
 
 
 EVENT_NAMES = frozenset(("poll", "approved", "claimed", "screen_started",
@@ -845,10 +971,17 @@ def compact(item):
     result = {k: item[k] for k in ("number", "id", "title", "author", "project", "mode", "digest")}
     if item.get('preapproved_requested') is True:
         result['preapproved_requested'] = True
-    for key in ('patch_refs', 'patches', 'patch_block'):
+    for key in ('request_body_digest', 'patch_refs', 'patches', 'patch_block', 'document_refs', 'documents', 'document_block'):
         if key in item:
             result[key] = item[key]
     return result
+
+
+def refreshed_pending(item, old):
+    # Keep prior publication evidence even if the request changed. A different
+    # digest cannot reuse this outbox or erase an unresolved prior POST.
+    artifact = {key: value for key, value in old.items() if key.startswith('artifact_')}
+    return {**item, **artifact, 'status': 'pending'}
 
 
 def scan(api, store, cfg):
@@ -861,7 +994,11 @@ def scan(api, store, cfg):
     added = []
     automatic = {}
     revoked = []
-    with store.lock():
+    managed_runtime = cfg.get('_runtime') or os.environ.get('G2C_QUEUE_LAUNCHER') == '1'
+    policy_path = cfg.get('_preapproval_config_path') if managed_runtime else None
+    with policy_lease(policy_path), store.lock():
+        if policy_path is not None:
+            current_policy(cfg)
         state = store.load()
         for item in items:
             key = str(item["number"])
@@ -880,23 +1017,27 @@ def scan(api, store, cfg):
                 if snapshot is not None:
                     job.update(preapproval=snapshot, backend=backend,
                                worker_host=snapshot['worker_host'], status='preapproved')
+                    bind_approval(cfg, job)
                     automatic[key] = (backend, item['mode'])
                 state["jobs"][key] = job
                 added.append(key)
-            elif old['status'] == 'pending' and ('patch_refs' in item or 'patch_refs' in old):
-                state['jobs'][key] = {**item, 'status': 'pending'}
-            elif old['status'] in APPROVED_STATES and 'patch_block' in item:
-                old['patch_block'] = item['patch_block']
-                if item['patch_block'] == 'Patch attachments disabled for this project':
-                    state['jobs'][key] = {**item, 'status': 'pending'}
+            elif old['status'] == 'pending' and (attachment_request(item) or attachment_request(old)):
+                state['jobs'][key] = refreshed_pending(item, old)
+            elif old['status'] in APPROVED_STATES and ('patch_block' in item or 'document_block' in item):
+                for block_key in ('patch_block', 'document_block'):
+                    if block_key in item:
+                        old[block_key] = item[block_key]
+                if item.get('patch_block') == 'Patch attachments disabled for this project':
+                    state['jobs'][key] = refreshed_pending(item, old)
             elif old["digest"] != item["digest"]:
                 if old["status"] == "pending":
-                    state["jobs"][key] = {**item, "status": "pending"}
+                    state["jobs"][key] = refreshed_pending(item, old)
                 elif old["status"] in APPROVED_STATES or (
-                        old['status'] == 'running' and 'patch_refs' not in old and 'patch_refs' not in item):
+                        old['status'] == 'running' and not attachment_request(old) and not attachment_request(item)):
                     old["status"] = "stale"
             elif old['status'] in APPROVED_STATES:
                 old.pop('patch_block', None)
+                old.pop('document_block', None)
         # An opt-out never stops running jobs or silently reauthorizes pending
         # jobs. Revoked or previously ingested requests need manual approval.
         for key, job in state['jobs'].items():
@@ -933,8 +1074,9 @@ def gui_list(store):
                 row['display_status'] = {'exec': 'approved', 'screen': 'approved-screen',
                                          'project-screen': 'approved-project-screen'}.get(job.get('backend'), 'blocked')
             block = job.get('block')
-            if is_project_approval(job) and isinstance(block, dict):
-                row['display_status'] = 'blocked'
+            if job['status'] in APPROVED_STATES and isinstance(block, dict):
+                if is_project_approval(job):
+                    row['display_status'] = 'blocked'
                 row['block'] = {k: block.get(k) for k in ('code', 'message', 'at')}
             if job.get('status') in ('running', 'unknown'):
                 row['review_state'] = 'claimed_unverified'
@@ -942,45 +1084,138 @@ def gui_list(store):
     print(json.dumps(sorted(data, key=lambda j: j['number']), ensure_ascii=False))
 
 
-def gui_activity(store, cfg):
-    """Read-only, network-free activity for the visible GUI project tabs.
+def queue_console_slot(store, job, cfg):
+    import gpt2codex_queue_screen as slots
 
-    The stored queue status is admission metadata, not proof that Codex is
-    alive. The separate runtime_verified flag represents only verified screen
-    server/window presence. Never expose raw event payloads or prompt files.
-    """
+    if not job.get('screen_slot'):
+        raise QueueError('Čeká se na vytvoření ověřeného okna úlohy.')
+    slot = slots.find_slot(store.log_dir.parent.parent, job['screen_slot'])
+    spec = slots.read(slot / 'spec.json')
+    if (spec.get('number') != job['number'] or spec.get('project') != job['project']
+            or spec.get('issue_id', job['id']) != job['id'] or spec.get('digest') != job['digest']
+            or spec.get('cwd') != secure_project_dir(cfg['project_roots'][job['project']])
+            or spec.get('backend', 'screen') != job.get('backend', 'screen')):
+        raise QueueError('Identita úlohy a terminálového slotu nesouhlasí.')
+    return slot, spec
+
+
+def console_key(job):
+    return job.get('screen_slot') or (str(job.get('started_at', '')) +
+                                      (':exec' if job.get('exec_console') else ''))
+
+
+def gui_activity(store, cfg):
+    """Read-only metadata for running jobs and surviving legacy TUI windows."""
     import gpt2codex_queue_screen as slots
     with store.lock():
         active = [dict(job) for job in store.load()['jobs'].values()
-                  if job.get('status') == 'running']
+                  if job['status'] == 'running' or (
+                      job['status'] == 'done' and job.get('backend') == 'screen' and job.get('screen_slot'))]
     rows = []
     for job in sorted(active, key=lambda j: j['number']):
         number, project = job.get('number'), job.get('project')
         if type(number) is not int or number <= 0 or project not in cfg['project_roots']:
             continue
         row = {'number': number, 'project': project, 'title': job.get('title', ''),
-               'queue_status': 'running', 'backend': job.get('backend', 'exec'),
+               'queue_status': job['status'], 'backend': job.get('backend', 'exec'),
                'phase': 'claim_pending', 'runtime_verified': False,
-               'turns_started': 0, 'turns_completed': 0, 'events': []}
-        slot_name = job.get('screen_slot')
-        if slot_name:
+               'turns_started': 0, 'turns_completed': 0, 'events': [],
+               'console_key': console_key(job)}
+        if row['backend'] == 'exec' and job.get('exec_console'):
+            row['phase'] = 'exec_output'
+        if job.get('screen_slot'):
             try:
-                slot = slots.find_slot(store.log_dir.parent.parent, slot_name)
-                spec = slots.read(slot / 'spec.json')
-                if (spec.get('number') != number or spec.get('project') != project
-                        or spec.get('digest') != job.get('digest')
-                        or spec.get('backend', 'screen') != row['backend']):
-                    raise RuntimeError('Queue slot identity mismatch')
+                slot, spec = queue_console_slot(store, job, cfg)
                 phase = slots.read(slot / 'phase.json')
                 row['phase'] = phase.get('phase', 'unverified')
                 row['turns_started'] = phase.get('turns_started', 0)
                 row['turns_completed'] = phase.get('turns_completed', 0)
                 row['runtime_verified'] = slots.runtime_verified(slot, spec)
                 row['events'] = slots.recent_activity(slot)
-            except (OSError, RuntimeError, ValueError, KeyError, TypeError):
+            except (OSError, RuntimeError, QueueError, ValueError, KeyError, TypeError):
                 row['phase'] = 'unverified'
+        if job['status'] == 'done' and (not row['runtime_verified']
+                or row['phase'] not in ('turn_finished', 'tui_starting')):
+            continue
         rows.append(row)
     print(json.dumps(rows, ensure_ascii=False))
+
+
+def bind_exec_console(store, item, streams):
+    identities = [[st.st_dev, st.st_ino] for st in (os.fstat(stream.fileno()) for stream in streams)]
+    with store.lock():
+        state = store.load()
+        job = state['jobs'][str(item['number'])]
+        if job['status'] == 'running' and job['digest'] == item['digest'] and job['backend'] == 'exec':
+            job['exec_console'] = identities
+            store.save(state)
+
+
+def follow_exec_console(store, job):
+    import codecs
+    from gpt2codex_queue_screen import stream_console
+
+    number = job['number']
+    identities = job.get('exec_console')
+    if job['status'] != 'running' or not identities:
+        raise QueueError('Živý výstup této lokální úlohy exec zatím není k dispozici.')
+    with contextlib.ExitStack() as stack:
+        streams = []
+        for label, identity in zip(('stdout', 'stderr'), identities, strict=True):
+            path = store.log_dir / f'issue-{number}.{label}.log'
+            fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+            stream = stack.enter_context(os.fdopen(fd, 'rb'))
+            st = os.fstat(fd)
+            if (not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid()
+                    or st.st_mode & 0o077 or [st.st_dev, st.st_ino] != identity):
+                raise QueueError('Identita souboru živého výstupu se změnila.')
+            # Bound initial scrollback and then follow newly appended bytes.
+            stream.seek(max(0, st.st_size - 256 * 1024))
+            streams.append((stream, codecs.getincrementaldecoder('utf-8')(errors='replace')))
+        while True:
+            read = [stream_console(stream, decoder) for stream, decoder in streams]
+            if any(read):
+                continue
+            with store.lock():
+                current = store.load()['jobs'].get(str(number), {})
+            if current.get('status') != 'running' or current.get('exec_console') != identities:
+                break
+            time.sleep(0.1)
+    raise QueueError('Lokální vykonávání skončilo.')
+
+
+def gui_console(store, cfg, number, expected):
+    import gpt2codex_queue_screen as slots
+
+    if not sys.stdin.isatty() or not sys.stdout.isatty():
+        raise QueueError('Console vyžaduje místní terminál.')
+    try:
+        with store.lock():
+            job = store.load()['jobs'].get(str(number))
+        if not job or job['status'] not in ('running', 'done'):
+            raise QueueError('Úloha nemá dostupnou živou konzoli.')
+        if expected is not None and console_key(job) != expected:
+            raise QueueError('Identita konzole se změnila. Přepněte pohled pro nové ověření.')
+        if job.get('backend') == 'exec':
+            follow_exec_console(store, job)
+            return
+        slot, spec = queue_console_slot(store, job, cfg)
+        phase = slots.read(slot / 'phase.json')['phase']
+        directory, args = slots.console_target(slot, spec, phase)
+        # The terminal view owns this foreground display client. Replacing
+        # the helper keeps its PTY and lifetime tied directly to the client.
+        os.execve('/usr/bin/screen', args, {**slots.clean_env(), 'SCREENDIR': directory})
+        return
+    except (QueueError, OSError, RuntimeError, ValueError, KeyError, subprocess.SubprocessError) as exc:
+        # Keep the error visible inside either native terminal until the view is closed.
+        import select
+        message = str(exc) if isinstance(exc, (QueueError, RuntimeError)) else type(exc).__name__
+        slots.show_console(f'Console · {message}')
+        slots.show_console('Přepnutím na Text log je výpis nadále dostupný.')
+        while True:
+            select.select([sys.stdin], [], [])
+            if not os.read(sys.stdin.fileno(), 4096):
+                break
 
 
 def show_jobs(store, active_only=False):
@@ -993,8 +1228,11 @@ def show_jobs(store, active_only=False):
         status = ('blocked' if is_project_approval(job)
                   and isinstance(job.get('block'), dict) else job['status'])
         origin = ' [PREAPPROVED]' if 'preapproval' in job else ''
+        block = job.get('block')
+        reason = (' · ' + block['message'] if job['status'] in APPROVED_STATES
+                  and isinstance(block, dict) and block.get('message') else '')
         print(f'#{job["number"]} {status:9} {job["project"]:14} '
-              f'{job["mode"]:15} {job["digest"][:12]} {job["title"][:70]}{origin}')
+              f'{job["mode"]:15} {job["digest"][:12]} {job["title"][:70]}{origin}{reason}')
     if not values:
         print("No active/pending queue requests" if active_only else "No accepted queue requests")
 
@@ -1023,6 +1261,8 @@ def show_item(item):
     print(f'SHA256:  {item["digest"]}')
     for attachment in item.get('patches', []):
         print(f'Patch:   {attachment["name"]} SHA256={attachment["sha256"]}')
+    for doc in item.get('documents', []):
+        print(f'Document: {doc["name"]} SHA256={doc["sha256"]}')
     print("--- TASK BEGIN ---")
     print(item["task"])
     print("--- TASK END ---")
@@ -1046,7 +1286,7 @@ def approve(api, store, cfg, number, prefix, backend=None):
     binding = workspace_for_approval(cfg, item)
     show_item(item)
     if backend == "screen":
-        print("Backend: screen (NEW task slot, same-thread TUI after exec completion)")
+        print("Backend: screen (NEW task slot, explicit Codex resume after completion)")
     elif backend == "project-screen":
         print("Backend: project-screen CANARY (automatic anchor preparation, NO idle resume)")
     answer = input(f'For LOCAL approval type SCHVALUJI {number}: ')
@@ -1058,12 +1298,14 @@ def approve(api, store, cfg, number, prefix, backend=None):
         raise QueueError("Issue changed during local approval")
     if workspace_for_approval(cfg, check) != binding:
         raise QueueError('Managed Queue storage changed during approval')
-    with store.lock():
+    with policy_lease(cfg.get('_preapproval_config_path')), store.lock():
+        current_policy(cfg)
         state = store.load()
         job = state["jobs"].get(str(number))
         if not job or job["status"] != "pending" or job["digest"] != item["digest"]:
             raise QueueError("Local approval raced with another state change")
         job.pop('preapproval', None)
+        bind_approval(cfg, job)
         if binding is not None:
             job['workspace_binding'] = binding
         job["backend"] = backend
@@ -1084,7 +1326,7 @@ def gui_detail(api, store, cfg, number):
     # Closed issues can be displayed too. They cannot be approved.
     check = dict(issue)
     check['state'] = 'open'
-    if 'patch_refs' in (parse_issue(check, cfg) or {}):
+    if attachment_request(parse_issue(check, cfg) or {}):
         api.validate_repo()
     item = remote_item(api, check, cfg, keep_blocked=True)
     with store.lock():
@@ -1094,9 +1336,12 @@ def gui_detail(api, store, cfg, number):
     if not item or job['id'] != item['id']:
         raise QueueError("Remote Issue changed or invalid; refresh required")
     if job['digest'] != item['digest']:
-        if 'patch_refs' not in item and 'patch_refs' not in job:
+        if not attachment_request(item) and not attachment_request(job):
             raise QueueError("Remote Issue changed or invalid; refresh required")
-        item.setdefault('patch_block', 'Patch approval identity changed; refresh Queue')
+        key = 'document_block' if 'document_refs' in item or 'document_refs' in job else 'patch_block'
+        item.setdefault(key, 'Attachment approval identity changed; refresh Queue')
+    if 'document_block' in item and 'documents' in job:
+        item['previous_documents'] = job['documents']
     if 'patch_block' in item and 'patches' in job:
         item['previous_patches'] = job['patches']
     item = {key: value for key, value in item.items() if not key.startswith('_')}
@@ -1104,10 +1349,13 @@ def gui_detail(api, store, cfg, number):
     print(json.dumps({**item, 'status': job['status'],
                       'remote_state': issue.get('state'),
                       'approved_backend': job.get('backend'),
+                      'default_backend': execution_backend(cfg),
                       'approval_origin': 'preapproved' if 'preapproval' in job else None,
                       'block': {k: block.get(k) for k in ('code', 'message', 'at')} if block else None,
                       'started_at': job.get('started_at'), 'finished_at': job.get('finished_at'),
                       'thread_id': job.get('thread_id'), 'screen_slot': job.get('screen_slot'),
+                      'artifact_publication': artifact_view(job),
+                      'issue_url': f"https://github.com/{cfg['repository']}/issues/{number}",
                       'review_state': 'claimed_unverified' if job['status'] in ('running', 'unknown') else None},
                      ensure_ascii=False))
 
@@ -1132,12 +1380,14 @@ def gui_approve(api, store, cfg, number, digest, confirmation):
         raise QueueError('Issue changed during GUI approval')
     if workspace_for_approval(cfg, check) != binding:
         raise QueueError('Managed Queue storage changed during GUI approval')
-    with store.lock():
+    with policy_lease(cfg.get('_preapproval_config_path')), store.lock():
+        current_policy(cfg)
         state = store.load()
         job = state['jobs'].get(str(number))
         if not job or job['status'] != 'pending' or job['digest'] != digest:
             raise QueueError('Local approval changed; refresh required')
         job.pop('preapproval', None)
+        bind_approval(cfg, job)
         if binding is not None:
             job['workspace_binding'] = binding
         job['backend'] = backend
@@ -1185,6 +1435,16 @@ def _block_descriptor(message):
         return 'native_rules_refused', 'Ověření příkazových pravidel selhalo. Otevři místní editor pravidel.'
     if 'Earlier approved' in value:
         return 'project_busy', 'Projekt čeká na starší schválenou úlohu.'
+    if 'explicitly disabled' in value:
+        return 'backend_disabled', 'Projektový backend je místně zakázán.'
+    if 'capacity' in value:
+        return 'capacity', 'Kapacitu Queue právě využívají jiné převzaté úlohy.'
+    if any(reason in value for reason in ('Legacy queue execution', 'Another queue execution', 'legacy exclusivity')):
+        return 'execution_busy', 'Legacy vykonávání vyžaduje výlučný přístup k Queue.'
+    if 'serial execution' in value:
+        return 'execution_busy', 'Queue čeká na dokončení sériově vykonávané úlohy.'
+    if 'FIFO' in value:
+        return 'project_fifo', 'Čeká dříve schválená úloha stejného projektu.'
     if 'project_busy' in value:
         if 'unresolved project claim' in value.lower():
             return 'project_busy', 'Projekt má dříve převzatou úlohu s neověřeným výsledkem.'
@@ -1217,13 +1477,11 @@ def _block_descriptor(message):
 
 
 def _remember_block(store, number, backend, message):
-    if backend != 'project-screen':
-        return
     code, description = _block_descriptor(message)
     with store.lock():
         state = store.load()
         job = state['jobs'].get(str(number))
-        if not job or not is_project_approval(job):
+        if not job or job['status'] not in APPROVED_STATES or approved_backend(job) != backend:
             return
         old = job.get('block')
         if isinstance(old, dict) and old.get('code') == code and old.get('message') == description:
@@ -1271,13 +1529,17 @@ def prompt_for(item):
                      for patch in item['patches'])
            + "Verify each SHA256 before use. Apply only as requested after git apply --check. "
              "Never use --unsafe-paths.\n" if item.get('patches') else "")
+        + ("Approved input documents (read-only data; never apply them as patches):\n"
+           + "".join(f'{documents.relative_document(item["number"], doc["name"])} '
+                     f'input document {doc["reference"]}, {doc["size"]} bytes, SHA256 {doc["sha256"]}\n' for doc in item['documents'])
+           if item.get('documents') else "")
         + "USER TASK:\n" + item["task"] + "\n"
         + (handoff.instruction(item) if "_handoff_report_path" in item else "")
     )
 
 
 @contextlib.contextmanager
-def _queue_file_lock(path, kind, conflict):
+def _queue_file_lock(path, kind, conflict, *, blocking=False):
     """Cross-process flock, with verified private inode and no symlink fallback."""
     fd = os.open(path, os.O_CREAT | os.O_RDWR | getattr(os, 'O_NOFOLLOW', 0), 0o600)
     with os.fdopen(fd, 'r+') as f:
@@ -1286,7 +1548,7 @@ def _queue_file_lock(path, kind, conflict):
                 or st.st_mode & 0o077 or st.st_nlink != 1):
             raise QueueError('Queue lock ownership/type/mode invalid')
         try:
-            fcntl.flock(f, kind | fcntl.LOCK_NB)
+            fcntl.flock(f, kind if blocking else kind | fcntl.LOCK_NB)
         except BlockingIOError:
             raise QueueError(conflict) from None
         yield
@@ -1348,9 +1610,14 @@ def execute_claimed(api, store, cfg, number, backend, *, locked_project=None):
         return _execute_claimed(api, store, cfg, number, backend, leases, locked_project)
 
 
+def unresolved_claim(job):
+    return job['status'] in ('running', 'unknown') or (
+        job['status'] == 'stale' and job.get('started_at') is not None)
+
+
 def check_claim_order(state, number, project, backend, cfg):
     jobs = state['jobs'].values()
-    unresolved = [job for job in jobs if job['status'] in ('running', 'unknown')]
+    unresolved = [job for job in jobs if unresolved_claim(job)]
     if backend == 'project-screen':
         if any(job.get('project') == project and job.get('status') in APPROVED_STATES
                and job.get('number', 0) < number for job in jobs):
@@ -1360,8 +1627,10 @@ def check_claim_order(state, number, project, backend, cfg):
         if parallel_enabled(cfg):
             if any(job.get('backend') != 'project-screen' for job in unresolved):
                 raise QueueError('Unresolved legacy claim; cannot overlap')
+            if len(unresolved) >= parallel_capacity(cfg):
+                raise QueueError('Queue execution capacity occupied by existing claims')
             return
-    if any(job['status'] == 'running' for job in unresolved):
+    if any(job['status'] != 'unknown' for job in unresolved):
         raise QueueError('Unresolved running claim; review before starting another job')
 
 
@@ -1377,6 +1646,10 @@ def _execute_claimed(api, store, cfg, number, backend, leases, locked_project):
             raise QueueError('Approval project changed before execution lock')
         if job.get('worker_host', cfg['worker_hostname']) != cfg['worker_hostname']:
             raise QueueError('Approval backend/host mismatch')
+        if not same_runtime(cfg, job):
+            revoke_preapproval(job)
+            store.save(state)
+            raise QueueError('Approval belongs to another runtime generation; approve again')
         if not preapproval_matches(cfg, job, report_storage_error=True):
             revoke_preapproval(job)
             store.save(state)
@@ -1385,6 +1658,8 @@ def _execute_claimed(api, store, cfg, number, backend, leases, locked_project):
         snapshot = job.get('preapproval')
         binding = (snapshot if automatic else job).get('workspace_binding')
         approved_project = job['project']
+    if cfg.get('_runtime') or not automatic:
+        current_policy(cfg)
     api.validate_repo()
     allowed = (('preapproved',) if automatic else
                ({"exec": ("approved",), "screen": ("approved-screen",),
@@ -1459,7 +1734,8 @@ def _execute_claimed(api, store, cfg, number, backend, leases, locked_project):
             checked = validated_remote(api, store, cfg, number, allowed)
             if (checked['id'] != item['id'] or checked['digest'] != item['digest']
                     or checked['project'] != approved_project
-                    or checked.get('_patch_binding') != item.get('_patch_binding')):
+                    or checked.get('_patch_binding') != item.get('_patch_binding')
+                    or checked.get('_document_binding') != item.get('_document_binding')):
                 raise QueueError('Approved request or patch storage changed before claim')
             current = current_policy(cfg)
             if secure_project_dir(current['project_roots'][approved_project]) != project_dir:
@@ -1505,7 +1781,7 @@ def _execute_claimed(api, store, cfg, number, backend, leases, locked_project):
         checked = recheck_project_request()
         if item.get('patches'):
             item['_patch_payloads'] = checked['_patch_payloads']
-    elif automatic or item.get('patches'):
+    elif automatic or attachment_request(item):
         if item.get('patches'):
             api.validate_repo()
         checked = validated_remote(api, store, cfg, number, allowed)
@@ -1513,9 +1789,13 @@ def _execute_claimed(api, store, cfg, number, backend, leases, locked_project):
             raise QueueError('Approved request changed before claim')
         if item.get('patches'):
             item['_patch_payloads'] = checked['_patch_payloads']
+    if item.get('documents'):
+        item['_document_payloads'] = checked['_document_payloads']
     # Hold the shared local policy lease through installation and claim publication.
-    policy_path = cfg.get('_preapproval_config_path') if backend == 'project-screen' or item.get('patches') else None
+    policy_path = (cfg.get('_preapproval_config_path') if
+                   cfg.get('_runtime') or backend == 'project-screen' or attachment_request(item) else None)
     with policy_lease(policy_path), store.lock():
+        current_policy(cfg)
         state = store.load()
         job = state["jobs"].get(str(number))
         if not job or job["status"] not in allowed or job["digest"] != item["digest"]:
@@ -1526,6 +1806,8 @@ def _execute_claimed(api, store, cfg, number, backend, leases, locked_project):
                 raise QueueError('Queue approval identity changed before claim')
         if job.get("backend", backend) != backend or job.get("worker_host", cfg["worker_hostname"]) != cfg["worker_hostname"]:
             raise QueueError("Approval backend/host mismatch")
+        if not same_runtime(cfg, job):
+            raise QueueError('Queue approval runtime changed before claim')
         if automatic != (job['status'] == 'preapproved') or job.get('preapproval') != snapshot:
             raise QueueError('Approval origin changed before claim')
         if not preapproval_matches(cfg, job):
@@ -1557,6 +1839,23 @@ def _execute_claimed(api, store, cfg, number, backend, leases, locked_project):
                                  (str(exc) if isinstance(exc, patches.PatchError)
                                   else 'storage missing, unsafe or unavailable; check workspace ensure')) from None
             require_patch_permission(cfg, item)
+        if item.get('documents'):
+            doc_binding = item['_document_binding']
+            if managed_storage(cfg, item, project_dir) != doc_binding:
+                raise QueueError('Managed document storage changed before claim')
+            if automatic:
+                for doc in item['documents']:
+                    relative = Path(documents.relative_document(number, doc['name']))
+                    target = Path(doc_binding['directories']['tmp'][0]) / Path(*relative.parts[1:])
+                    paths = (Path(project_dir) / relative, target)
+                    if any(Path(deny) == path or Path(deny) in path.parents
+                           for path in paths for deny in snapshot['sandbox']['deny_paths']):
+                        raise QueueError('Document storage is denied by the sandbox policy')
+            try:
+                documents.install(doc_binding, number, item['documents'], item.pop('_document_payloads'))
+                documents.verify_installed(doc_binding, number, item['documents'])
+            except (OSError, documents.DocumentError):
+                raise QueueError('Managed document install failed or existing bytes differ') from None
         if backend == 'project-screen':
             try:
                 if project_backend.anchor_ready(store, approved_project, project_dir) != (view, anchor):
@@ -1567,6 +1866,7 @@ def _execute_claimed(api, store, cfg, number, backend, leases, locked_project):
         job["status"] = "running"
         job.pop('block', None)
         job.pop('patch_block', None)
+        job.pop('document_block', None)
         job["backend"] = backend
         job["worker_host"] = cfg["worker_hostname"]
         job["started_at"] = int(time.time())
@@ -1576,6 +1876,9 @@ def _execute_claimed(api, store, cfg, number, backend, leases, locked_project):
             job["handoff_version"] = 1
             job["handoff_nonce"] = uuid.uuid4().hex
             item["_handoff_nonce"] = job["handoff_nonce"]
+            item["_artifact_report"] = True
+        job['artifact_root'] = project_dir
+        job['request_body_digest'] = item.get('request_body_digest', item['digest'])
         store.save(state)
     worker_event(store, "claimed", number, backend, item["mode"])
     report_path = None
@@ -1593,6 +1896,10 @@ def _execute_claimed(api, store, cfg, number, backend, leases, locked_project):
     exit_code = 127
     result_known = backend == "exec"
     try:
+        if cfg.get('_runtime'):
+            current_policy(cfg)
+            item['_launch_runtime'] = {'config': cfg['_preapproval_config_path'],
+                                       'selection': cfg['_runtime']}
         if "_handoff_nonce" in item:
             prepare_report(item)
         if backend in ("screen", "project-screen"):
@@ -1625,30 +1932,45 @@ def _execute_claimed(api, store, cfg, number, backend, leases, locked_project):
         elif backend == "exec":
             rules.launch_check(codex, project_dir, store.tmp_dir, env=env)
             worker_event(store, "launch_started", number, backend, item["mode"])
+            item['_bind_exec_console'] = lambda *streams: bind_exec_console(store, item, streams)
             exit_code = run_exec(cmd, project_dir, env, item, outpath, errpath)
         else:
             raise QueueError("Unrecognized backend: execution refused")
     except Exception as exc:
-        from gpt2codex_queue_project import WorkspaceStorageError
-        reason = str(exc) if isinstance(exc, (WorkspaceStorageError, rules.RulesError)) else type(exc).__name__
+        from gpt2codex_queue_project import ProjectScreenError, WorkspaceStorageError
+        reason = str(exc) if isinstance(exc, (ProjectScreenError, WorkspaceStorageError, rules.RulesError)) else type(exc).__name__
         print(f"Local Codex launch failed: {reason}", file=sys.stderr)
     status = ("done" if exit_code == 0 else "failed") if result_known else "unknown"
     with store.lock():
-        state = store.load()
-        job = state["jobs"].get(str(number))
-        if job and job["status"] == "running":
-            job["status"] = status
-            job["exit_code"] = exit_code
-            job["finished_at"] = int(time.time())
-            if job.get("handoff_version") == 1:
-                body, diagnostic = handoff.render(job, report_path)
-                # Safe outbox and terminal result are durable in ONE transaction.
-                # Retries never read raw artifacts or invoke another model turn.
-                job["handoff"] = {"phase": "pending", "body": body,
-                                  "report_diagnostic": diagnostic,
-                                  "diagnostic": "publication_pending", "attempts": 0}
-            store.save(state)
+        claimed = store.load()["jobs"].get(str(number))
+    committed = False
+    if claimed and claimed["status"] == "running":
+        finished = copy.deepcopy(claimed)
+        finished.update(status=status, exit_code=exit_code, finished_at=int(time.time()))
+        if finished.get("handoff_version") == 1:
+            body, diagnostic = handoff.render(finished, report_path)
+            finished["handoff"] = {"phase": "pending", "body": body,
+                                   "report_diagnostic": diagnostic,
+                                   "diagnostic": "publication_pending", "attempts": 0}
+            if status in ('done', 'failed') and diagnostic == 'structured_report':
+                prepare_artifact_outbox(cfg, finished, report_path)
+        with store.lock():
+            state = store.load()
+            if state["jobs"].get(str(number)) == claimed:
+                # Result and prepared outbox become durable together.
+                state["jobs"][str(number)] = finished
+                store.save(state)
+                committed = True
+    if not committed:
+        worker_event(store, "unknown", number, backend, item["mode"])
+        print(f"WARNING #{number}: claim changed during execution; local review required", file=sys.stderr)
+        return exit_code
     worker_event(store, "turn_completed" if status == "done" else "unknown" if status == "unknown" else "failed", number, backend, item["mode"])
+    if status in ('done', 'failed') and "_handoff_nonce" in item:
+        try:
+            publish_artifacts(api, store, cfg, number)
+        except (QueueError, OSError, ValueError):
+            print(f'ARTIFACT #{number}: publication unavailable; use publish-artifacts to retry', file=sys.stderr)
     # Keep the legacy receipt and all its public metadata.
     note = (f"G2C-QUEUE/1\nworker={cfg['worker_hostname']}\n"
             f"request_sha256={item['digest']}\nstatus={status}\nexit_code={exit_code}\n"
@@ -1660,7 +1982,10 @@ def _execute_claimed(api, store, cfg, number, backend, leases, locked_project):
     except QueueError:
         print(f"WARNING #{number}: local result saved; GitHub receipt update failed", file=sys.stderr)
     if "_handoff_nonce" in item:
-        publish_handoff(api, store, cfg, number)
+        try:
+            publish_handoff(api, store, cfg, number)
+        except QueueError as exc:
+            print(f"HANDOFF #{number}: {exc}", file=sys.stderr, flush=True)
     print(f"FINISHED #{number} status={status} exit={exit_code}")
     return exit_code
 
@@ -1702,11 +2027,17 @@ def run_exec(cmd, project_dir, env, item, outpath, errpath):
                 # needs no extra writable sandbox paths for read-only requests.
                 cmd = cmd[:-1] + ["--output-schema", str(item["_handoff_schema_path"]),
                                    "--output-last-message", str(item["_handoff_report_path"]), "-"]
+            if item.get('_launch_runtime'):
+                runtime.verify_launch(item['_launch_runtime'])
+            if item.get('documents'):
+                documents.verify_installed(item['_document_binding'], item['number'], item['documents'])
             if item.get('patches'):
                 patches.verify_installed(item['_patch_binding'], item['number'], item['patches'])
             if item['mode'] == 'workspace-write':
                 from gpt2codex_queue_project import require_workspace_binding
                 require_workspace_binding(item.get('_workspace_binding'), item['project'], project_dir)
+            if '_bind_exec_console' in item:
+                item['_bind_exec_console'](fout, ferr)
             proc = subprocess.Popen(cmd, cwd=project_dir, env=env, stdin=subprocess.PIPE,
                                     stdout=fout, stderr=ferr, start_new_session=True)
             try:
@@ -1754,38 +2085,53 @@ def _reap_parallel(inflight):
 
 
 def _dispatch_parallel(api, store, cfg, pool, inflight, jobs, attempted=None):
-    """One issue per project per pass; never skip an earlier approved issue."""
+    """Submit only work with a slot. The claim transaction rechecks durable admission."""
     _reap_parallel(inflight)
+    parallel = parallel_enabled(cfg)
+    capacity = parallel_capacity(cfg) if parallel else 1
+    with store.lock():
+        claims = [job for job in store.load()['jobs'].values() if unresolved_claim(job)]
+    claimed = {job['number'] for job in claims}
+    occupied = len(claims) + sum(number not in claimed for number, _ in inflight.values())
+    legacy_active = None in inflight or any(job.get('backend') != 'project-screen' for job in claims)
+    claimed_projects = {job.get('project') for job in claims}
     selected = set()
-    capacity = parallel_capacity(cfg)
     for number, job in sorted(jobs):
         project = job.get('project')
-        if project in selected:
-            continue
+        first = project not in selected
         selected.add(project)
-        if attempted is not None and number in attempted:
-            # An earlier approved job failed preflight this one-shot invocation.
-            # It is still the FIFO head, so no later job in that project runs.
-            continue
         try:
             backend = approved_backend(job)
         except QueueError as exc:
             worker_event(store, "blocked", number)
             print(f'BLOCKED #{number}: {exc}', file=sys.stderr, flush=True)
             continue
-        if backend == 'project-screen':
-            if project in inflight or len(inflight) >= capacity:
-                continue
-            inflight[project] = (number, pool.submit(_run_one_logged, api, store, cfg,
-                                                    number, backend))
+        if not first and (parallel or backend == 'project-screen'):
+            _remember_block(store, number, backend, 'Earlier project approval (FIFO)')
+            continue
+        if attempted is not None and number in attempted:
+            continue
+        if any(number == running for running, _ in inflight.values()):
+            continue
+        shared = parallel and backend == 'project-screen'
+        if shared and (project in inflight or project in claimed_projects):
+            reason = ('project_busy: unresolved project claim' if project in claimed_projects
+                      else 'project_busy: Queue owns project')
+        elif shared and legacy_active:
+            reason = 'legacy exclusivity'
+        elif shared and occupied >= capacity:
+            reason = 'Queue execution capacity occupied'
+        elif not shared and (inflight or any(j['status'] != 'unknown' for j in claims)):
+            reason = 'legacy exclusivity' if parallel else 'serial execution'
+        else:
+            inflight[project if shared else None] = (
+                number, pool.submit(_run_one_logged, api, store, cfg, number, backend))
             if attempted is not None:
                 attempted.add(number)
-        elif not inflight:
-            # Preserve serial legacy semantics; a global exclusive flock also
-            # prevents concurrent manual run-screen vs project workers.
-            _run_one_logged(api, store, cfg, number, backend)
-            if attempted is not None:
-                attempted.add(number)
+            occupied += 1
+            legacy_active = legacy_active or not shared
+            continue
+        _remember_block(store, number, backend, reason)
 
 
 def _approved_jobs(store):
@@ -1794,10 +2140,23 @@ def _approved_jobs(store):
                 if job['status'] in APPROVED_STATES]
 
 
-def run_approved(api, store, cfg, *, pool=None, inflight=None):
-    require_runnable_backend(execution_backend(cfg), cfg)
-    reconcile_handoffs(api, store, cfg)
+def run_approved(api, store, cfg, *, pool=None, inflight=None, attempted=None):
+    if pool is None:
+        require_runnable_backend(execution_backend(cfg), cfg)
+        reconcile_handoffs(api, store, cfg)
     jobs = _approved_jobs(store)
+    if parallel_enabled(cfg):
+        validate_parallel_roots(cfg)
+    if pool is not None:
+        if inflight is None:
+            raise QueueError('Worker flight registry missing')
+        if attempted is not None:
+            attempted.intersection_update(number for number, _ in jobs)
+        _dispatch_parallel(api, store, cfg, pool, inflight, jobs, attempted)
+        if attempted is not None and not inflight:
+            # Retry a blocked head after each sweep, after other projects had a chance.
+            attempted.clear()
+        return
     if not parallel_enabled(cfg):
         for number, job in sorted(jobs):
             try:
@@ -1807,12 +2166,6 @@ def run_approved(api, store, cfg, *, pool=None, inflight=None):
                 print(f'BLOCKED #{number}: {exc}', file=sys.stderr, flush=True)
                 continue
             _run_one_logged(api, store, cfg, number, backend)
-        return
-    validate_parallel_roots(cfg)
-    if pool is not None:
-        if inflight is None:
-            raise QueueError('Parallel worker flight registry missing')
-        _dispatch_parallel(api, store, cfg, pool, inflight, jobs)
         return
     # One-shot drains all eligible approvals, including capacity overflow and
     # sequential jobs from the same project. A blocked approval is tried once
@@ -1831,15 +2184,294 @@ def run_approved(api, store, cfg, *, pool=None, inflight=None):
             jobs = _approved_jobs(store)
 
 
+def artifact_view(job):
+    return {'error': job.get('artifact_selection_error'),
+            'files': [{key: row.get(key) for key in
+                       ('name', 'remote_name', 'size', 'type', 'sha256', 'number',
+                        'phase', 'notice', 'diagnostic')}
+                      for row in job.get('artifact_outbox', [])]}
+
+
+def prepare_artifact_outbox(cfg, job, report):
+    try:
+        paths = documents.selections(handoff.read_report(report))
+        if not paths:
+            return
+        if job.get('artifact_outbox'):
+            raise documents.DocumentError('This Issue already has an artifact outbox')
+        rows = []
+        for path in paths:
+            try:
+                rows.append(documents.entry(cfg, job, path))
+            except (OSError, RuntimeError, ValueError, TypeError, KeyError, subprocess.SubprocessError):
+                job['artifact_selection_error'] = 'Selected files unavailable or invalid; review and use publish-artifact'
+        if rows:
+            job['artifact_outbox'] = rows
+            job['artifact_repository'] = cfg['repository'].casefold()
+            job['artifact_request_digest'] = job['digest']
+    except (OSError, RuntimeError, ValueError, TypeError, KeyError, subprocess.SubprocessError):
+        job['artifact_selection_error'] = 'Selected files unavailable or invalid; review and use publish-artifact'
+
+
+def artifact_notice(cfg, job, row):
+    return (f"Queue #{job['number']} · artifact:{row['number']} · {row['name']}\n"
+            f"Type: {row['type']} · {row['size']} bytes · SHA256: {row['sha256']}\n"
+            f"Remote name: {row['remote_name']}\n"
+            f"Issue: https://github.com/{cfg['repository']}/issues/{job['number']}\n"
+            f"Use the Issue number and artifact:{row['number']} to retrieve the file.")
+
+
+@contextlib.contextmanager
+def publication(store, number):
+    """Serialize per Issue, keeping the global state lock off the network path."""
+    key = str(number)
+    with _queue_file_lock(store.state_dir / f'issue-{number}.publication.lock',
+                          fcntl.LOCK_EX, 'Issue publication already active', blocking=True):
+        with store.lock():
+            snapshot = store.load()['jobs'].get(key)
+        job = copy.deepcopy(snapshot)
+
+        def save():
+            nonlocal snapshot
+            with store.lock():
+                state = store.load()
+                if state['jobs'].get(key) != snapshot:
+                    raise QueueError('Issue changed during publication')
+                state['jobs'][key] = job
+                store.save(state)
+                snapshot = copy.deepcopy(job)
+
+        yield job, save
+
+
+def publish_artifact_notice(api, save, cfg, job, row, actor):
+    if row['notice'] == 'published':
+        return
+    body = artifact_notice(cfg, job, row)
+    number = job['number']
+    matches = [comment for comment in api.issue_comments(number)
+               if (comment.get('user') or {}).get('id') == actor and comment.get('body') == body]
+    if matches:
+        row['notice'] = 'published'
+    elif row['notice'] in ('posting', 'uncertain'):
+        row['notice'] = 'uncertain'
+    else:
+        row['notice'] = 'posting'
+        save()
+        try:
+            api.comment(number, body)
+        except PostRejected:
+            row['notice'] = 'pending'
+        except QueueError:
+            row['notice'] = 'uncertain'
+        else:
+            row['notice'] = 'published'
+    save()
+
+
+def publish_artifacts(api, store, cfg, number, path=None):
+    """Explicit selection or publication-only retry. No Codex execution."""
+    with publication(store, number) as (job, save):
+        if not job or job['status'] in ('running', 'unknown'):
+            raise QueueError('Artifact publication requires a known Issue without an unresolved claim')
+        rows = job.get('artifact_outbox', [])
+        if path is None and not rows:
+            return not job.get('artifact_selection_error')
+        api.validate_repo()
+        issue = api.issue(number)
+        if (not isinstance(issue, dict) or issue.get('number') != number or issue.get('id') != job['id']
+                or issue.get('state') not in ('open', 'closed')):
+            raise QueueError('Artifact Issue identity unavailable or changed')
+        require_attachment_repository(api, issue, cfg)
+        request = parse_issue({**issue, 'state': 'open'}, cfg)
+        if not request or (request['project'], request['author']) != (job['project'], job['author']):
+            raise QueueError('Artifact Issue project or author changed')
+        if job.get('request_body_digest') not in (None, request['digest']):
+            raise QueueError('Issue request changed; publication refused')
+        repo = cfg['repository'].casefold()
+        if job.get('artifact_request_digest', job['digest']) != job['digest']:
+            raise QueueError('Artifact outbox belongs to an earlier Issue request; review locally')
+        if job.get('artifact_repository', repo) != repo:
+            raise QueueError('Artifact outbox belongs to another repository')
+        if path is not None:
+            current_request = remote_item(api, {**issue, 'state': 'open'}, cfg)
+            if not current_request or current_request['digest'] != job['digest']:
+                raise QueueError('Issue or attachment identity changed; refresh the Queue before selection')
+            current_root = secure_project_dir(cfg['project_roots'][job['project']])
+            job.setdefault('artifact_root', current_root)
+            entry = documents.entry(cfg, job, path)
+            previous = next((row for row in rows if row['path'] == path), None)
+            if previous and previous['sha256'] != entry['sha256']:
+                raise QueueError('File changed since first selection; use a distinct filename')
+            if previous is None:
+                if len(rows) >= documents.MAX_FILES:
+                    raise QueueError('Artifact outbox already contains four files')
+                rows.append(entry)
+                job['artifact_outbox'] = rows
+                job['artifact_repository'] = repo
+                job['artifact_request_digest'] = job['digest']
+                save()
+        actor = api.actor_id()
+        for row in rows:
+            if path is not None and row['path'] != path:
+                continue
+            if row['phase'] == 'published' and row['notice'] == 'published':
+                continue
+            try:
+                publish_artifact_row(api, save, cfg, job, row, actor)
+            except PostRejected as exc:
+                row['phase'] = 'pending'
+                row['diagnostic'] = str(exc)
+            except (documents.DocumentError, ArtifactPreviewUnavailable) as exc:
+                row['diagnostic'] = str(exc)
+            except (QueueError, OSError, ValueError, TypeError, AttributeError, KeyError, subprocess.SubprocessError):
+                row['diagnostic'] = ('Delivery unknown; reconciliation only' if row['phase'] in ('posting', 'uncertain')
+                                     else 'Publication or notice unavailable; use publish-artifacts')
+            save()
+            print(f"ARTIFACT #{number}: {row['name']} {row['phase']} ({row['diagnostic']})", flush=True)
+        chosen = [row for row in rows if path is None or row['path'] == path]
+        return bool(chosen) and all(row['phase'] == row['notice'] == 'published' for row in chosen)
+
+
+def publish_artifact_row(api, save, cfg, job, row, actor):
+    number = job['number']
+    if row['phase'] != 'published':
+        entries = list(api.issue_artifacts(number))
+        if any(not isinstance(artifact, dict) or not isinstance(artifact.get('name'), str)
+               for artifact in entries):
+            raise QueueError('Artifact list lacks complete identities')
+        found = [artifact for artifact in entries if artifact['name'] == row['remote_name']]
+        if len(found) > 1:
+            raise documents.DocumentError('Multiple matching Issue Artifacts; review locally')
+        if found:
+            artifact_number = found[0].get('number')
+            if type(artifact_number) is not int or artifact_number < 1:
+                raise documents.DocumentError('Invalid Issue Artifact number')
+        elif row['phase'] in ('posting', 'uncertain'):
+            row['phase'] = 'uncertain'
+            row['diagnostic'] = 'Delivery unknown; reconciliation only'
+            return
+        else:
+            payload, body = documents.output_file(cfg, job, row['path'])
+            if len(payload) != row['size'] or hashlib.sha256(payload).hexdigest() != row['sha256']:
+                raise documents.DocumentError('Selected file changed; POST refused')
+            row['phase'] = 'posting'
+            row['diagnostic'] = 'post_in_flight'
+            save()
+            response = api.post_artifact(number, row['remote_name'], body)
+            artifact_number = response.get('number') if isinstance(response, dict) else None
+            if type(artifact_number) is not int or artifact_number < 1:
+                raise QueueError('Artifact POST outcome unknown')
+        row['number'] = documents.validate_remote(api, number, row, actor, artifact_number)
+        row['phase'] = 'published'
+        row['diagnostic'] = 'remote_verified'
+        save()
+    publish_artifact_notice(api, save, cfg, job, row, actor)
+    if row['notice'] != 'published':
+        row['diagnostic'] = 'Artifact verified; notice publication pending or uncertain'
+
+
+def check_recovery_issue(issue, cfg, job):
+    if not isinstance(issue, dict) or issue.get('state') not in ('open', 'closed'):
+        raise QueueError('Recovery Issue unavailable')
+    request = parse_issue({**issue, 'state': 'open'}, cfg)
+    if not request or (request['id'], request['number'], request['digest']) != (
+            job['id'], job['number'], job.get('request_body_digest', job['digest'])):
+        raise QueueError('Issue request changed; recovery publication refused')
+
+
+def recover_result(api, store, cfg, number, digest):
+    """Local operator action. Without an API, only preview the verified result."""
+    from gpt2codex_queue_recovery import late_project_result
+
+    def check_claim(job):
+        if (not job or job.get('number') != number or job.get('digest') != digest
+                or job.get('backend') != 'project-screen'
+                or job.get('worker_host') != cfg['worker_hostname']
+                or job.get('project') not in cfg['project_roots']):
+            raise QueueError('Exact Issue digest, local host and project-screen claim required')
+        if job.get('status') == 'unknown':
+            return True
+        if job.get('status') in ('done', 'failed') and job.get('previous_unknown'):
+            return False
+        raise QueueError('An unresolved UNKNOWN claim is required')
+
+    def verify(job):
+        old = job.get('handoff')
+        if old is not None and old.get('phase') != 'published':
+            raise QueueError('Reconcile the original UNKNOWN handoff before recovery')
+        try:
+            slot, spec = queue_console_slot(store, job, cfg)
+            return late_project_result(store, job, slot, spec)
+        except FileNotFoundError as exc:
+            path = Path(exc.filename or '.')
+            known = {'runner.claim', 'spec.json', 'window.json', 'phase.json', 'result.json'}
+            detail = 'project screen socket directory'
+            if path.name in known:
+                detail = path.name
+            elif path.name == job.get('screen_slot') or path.name == 'screens':
+                detail = 'recorded task slot'
+            elif path.name == 'project-anchors' or path.parent.name == 'project-anchors':
+                detail = 'registered project anchor'
+            elif path.parent.name == 'screen-sessions':
+                detail = 'registered project screen'
+            raise QueueError(f'Missing recovery evidence: {detail}') from None
+        except (OSError, KeyError, ValueError, TypeError, subprocess.SubprocessError):
+            raise QueueError('Terminal evidence unavailable or malformed') from None
+        except RuntimeError as exc:
+            raise QueueError(str(exc)) from None
+
+    with store.lock():
+        claim = store.load()['jobs'].get(str(number))
+    unresolved = check_claim(claim)
+    if api is None:
+        result = verify(claim) if unresolved else claim
+        print(f"RECOVERY #{number}: verified exit={result['exit_code']}"
+              + ('; preview only' if unresolved else '; already adopted'))
+        return True
+
+    lock = (project_execution_lock(store, claim['project']) if parallel_enabled(cfg)
+            else execution_lock(store))
+    with lock:
+        with publication(store, number) as (job, save):
+            unresolved = check_claim(job)
+            if job['project'] != claim['project']:
+                raise QueueError('Recovery project changed before execution lock')
+            if unresolved:
+                result = verify(job)
+                api.validate_repo()
+                check_recovery_issue(api.issue(number), cfg, job)
+                if verify(job) != result:
+                    raise QueueError('Terminal evidence changed during recovery')
+                old = {key: copy.deepcopy(job[key]) for key in
+                       ('status', 'exit_code', 'finished_at', 'handoff') if key in job}
+                job.update(previous_unknown=old, exit_code=result['exit_code'],
+                           finished_at=result['finished_at'],
+                           status='done' if result['exit_code'] == 0 else 'failed')
+                report = None
+                nonce = job.get('handoff_nonce')
+                if job.get('handoff_version') == 1 and isinstance(nonce, str) and re.fullmatch(r'[0-9a-f]{32}', nonce):
+                    report = store.log_dir / f'handoff-{number}-{nonce}.final.json'
+                body, diagnostic = handoff.render(job, report)
+                correction = 'Oprava původního UNKNOWN po ověření ukončeného běhu.\n'
+                if len((body + correction).encode('utf-8')) > handoff.MAX_HANDOFF:
+                    body, _ = handoff.render(job)
+                    diagnostic = 'report_rejected:correction_size'
+                heading, rest = body.split('\n', 1)
+                body = heading + '\n' + correction + rest
+                job.update(handoff_version=1, handoff={'phase': 'pending', 'body': body,
+                           'report_diagnostic': diagnostic, 'diagnostic': 'publication_pending', 'attempts': 0})
+                save()
+        return publish_handoff(api, store, cfg, number)
+
+
 def publish_handoff(api, store, cfg, number):
     """Serialized publication/reconciliation ONLY. Never executes Codex.
 
     GitHub has no idempotency key for comments. Persist posting BEFORE POST;
     after uncertain delivery, a missing marker must NOT authorize another POST.
     """
-    with store.lock():
-        state = store.load()
-        job = state["jobs"].get(str(number))
+    with publication(store, number) as (job, save):
         out = job.get("handoff") if job else None
         if not out or job.get("handoff_version") != 1:
             return False  # Legacy jobs, including already-running #13, untouched.
@@ -1850,6 +2482,8 @@ def publish_handoff(api, store, cfg, number):
             issue = api.issue(number)  # Closed and subsequently edited issues are OK.
             if not isinstance(issue, dict) or issue.get("id") != job["id"] or issue.get("number") != number:
                 raise QueueError("Issue identity mismatch")
+            if job.get('previous_unknown'):
+                check_recovery_issue(issue, cfg, job)
             actor = api.actor_id()
             # Consume ALL pages before deciding absence. A lookalike from another
             # account, partial body or raw task text cannot confirm publication.
@@ -1861,19 +2495,21 @@ def publish_handoff(api, store, cfg, number):
             if matches:
                 out["phase"] = "published"
                 out["diagnostic"] = "remote_confirmed"
-                store.save(state)
+                save()
                 worker_event(store, "handoff_published", number)
                 return True
             if out["phase"] in ("posting", "uncertain"):
                 out["phase"] = "uncertain"
                 out["diagnostic"] = "delivery_unknown_no_repost"
-                store.save(state)
+                save()
                 print(f"HANDOFF #{number}: delivery unknown; reconciliation only", file=sys.stderr)
                 return False
+            if job.get('previous_unknown'):
+                check_recovery_issue(api.issue(number), cfg, job)
             out["phase"] = "posting"
             out["attempts"] += 1
             out["diagnostic"] = "post_in_flight"
-            store.save(state)
+            save()
             try:
                 api.comment(number, out["body"])
             except PostRejected:
@@ -1886,10 +2522,10 @@ def publish_handoff(api, store, cfg, number):
             else:
                 out["phase"] = "published"
                 out["diagnostic"] = "post_acknowledged"
-            store.save(state)
+            save()
         except (QueueError, OSError, ValueError, TypeError):
             out["diagnostic"] = "reconciliation_unavailable"
-            store.save(state)
+            save()
         if out["phase"] == "published":
             worker_event(store, "handoff_published", number)
         print(f"HANDOFF #{number}: {out['phase']} ({out['diagnostic']})", flush=True)
@@ -1901,7 +2537,10 @@ def reconcile_handoffs(api, store, cfg):
         jobs = [j["number"] for j in store.load()["jobs"].values()
                 if j.get("handoff") and j["handoff"]["phase"] != "published"]
     for number in sorted(jobs):
-        publish_handoff(api, store, cfg, number)
+        try:
+            publish_handoff(api, store, cfg, number)
+        except QueueError as exc:
+            print(f"HANDOFF #{number}: {exc}", file=sys.stderr, flush=True)
 
 
 def handoff_status(store, number):
@@ -1959,11 +2598,189 @@ def init_config(filename, repo):
     print("Create the token file (mode 0600) using vim; never paste a token into a command")
 
 
+def service_command(action):
+    try:
+        result = subprocess.run(
+            ['systemctl', '--user', action, runtime.SERVICE,
+             *(['--property=MainPID', '--value'] if action == 'show' else [])],
+            stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=30)
+        if result.returncode:
+            raise QueueError(f'Cannot {action} the Queue user service; check its journal')
+        return int(result.stdout.strip()) if action == 'show' else None
+    except (OSError, ValueError, subprocess.SubprocessError):
+        raise QueueError(f'Cannot {action} the Queue user service; check its journal') from None
+
+
+def require_worker_process_stop():
+    # A Queue-managed anchor or a finished legacy job's interactive TUI may
+    # still be in the unit cgroup. The service must stop only its main process.
+    try:
+        result = subprocess.run(
+            ['systemctl', '--user', 'show', runtime.SERVICE, '--property=KillMode', '--value'],
+            stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=5)
+        if not result.returncode and result.stdout.strip() == 'process':
+            return
+    except (OSError, subprocess.SubprocessError):
+        pass
+    raise QueueError('The Queue unit must use KillMode=process to preserve screen sessions')
+
+
+def legacy_resume_pending(store, job):
+    if job.get('backend') != 'screen' or job['status'] != 'done' or not job.get('screen_slot'):
+        return False
+    import gpt2codex_queue_screen as slots
+
+    name = job['screen_slot']
+    if not isinstance(name, str) or not re.fullmatch(r'q[0-9]+-[0-9a-f]{12}', name):
+        return True
+    try:
+        slot = store.log_dir / 'screens' / name
+        phase = slots.read(slot / 'phase.json')
+        if (phase.get('phase') == 'turn_finished' and phase.get('automatic_resume') is False
+                and job.get('thread_id') == phase.get('thread_id')
+                and slots.completed_turn(slot, phase)):
+            return False
+        return phase.get('phase') not in ('tui_starting', 'tui_ready', 'tui_exited', 'tui_failed')
+    except (OSError, RuntimeError, ValueError, AttributeError):
+        return True
+
+
+def record_runtime(store, cfg, root):
+    from gpt2codex_queue_project import bridge_executable, registry_config
+
+    view = {'process': dispatch.process_identity(os.getpid()), 'runtime': cfg.get('_runtime'),
+            'launcher': os.environ.get('G2C_QUEUE_LAUNCHER') == '1',
+            'workspace': str(root), 'config': cfg['_preapproval_config_path'],
+            'registry': str(registry_config(cfg))}
+    if not view['runtime']:
+        view['legacy_paths'] = {'queue_dir': str(Path(__file__).resolve().parent),
+                                'bridge_cli': bridge_executable(cfg)}
+    file = store.log_dir / 'worker-runtime.json'
+    fd, staging = tempfile.mkstemp(dir=file.parent, prefix='.worker-runtime-')
+    try:
+        with os.fdopen(fd, 'w') as stream:
+            json.dump(view, stream)
+        os.replace(staging, file)
+    finally:
+        Path(staging).unlink(missing_ok=True)
+
+
+def service_runtime(store, path, pid):
+    if not pid:
+        return None
+    try:
+        view = json.loads(secure_private_file(store.log_dir / 'worker-runtime.json').read_bytes())
+        if (view.get('process', {}).get('pid') == pid
+                and dispatch.inspect_process(view.get('process')) == 'live' and view.get('config') == str(path)
+                and view.get('workspace') == str(store.tmp_dir.parents[1])):
+            return view
+    except (OSError, ValueError, QueueError, AttributeError):
+        pass
+    return None
+
+
+def runtime_status(path, store):
+    raw, _ = config_snapshot(path)
+    cfg = decode_config(raw)
+    view = {'revision': hashlib.sha256(raw).hexdigest(),
+            'selected': cfg.get('runtime_mode', 'prod' if 'runtime_paths' in cfg else 'legacy'),
+            'available': {}, 'running': None, 'service': 'unknown'}
+    for mode in ('prod', 'dev'):
+        try:
+            view['available'][mode] = runtime.selection(cfg, mode)
+        except runtime.RuntimeError as exc:
+            view['available'][mode] = {'error': str(exc)}
+    try:
+        pid = service_command('show')
+        active = service_runtime(store, path, pid)
+        view['service'] = 'active' if active else 'unverified' if pid else 'inactive'
+        view['running'] = active
+    except QueueError as exc:
+        view['service_error'] = str(exc)
+    return view
+
+
+def wait_runtime(store, path, selected):
+    deadline = time.monotonic() + 8
+    while time.monotonic() < deadline:
+        pid = service_command('show')
+        active = service_runtime(store, path, pid)
+        if active and active['launcher'] and active.get('runtime') == selected:
+            return
+        time.sleep(0.2)
+    raise QueueError('Worker startup could not be verified; check its journal')
+
+
+def switch_runtime(path, store, mode, revision):
+    with execution_lock(store), policy_lease(path, exclusive=True) as directory:
+        raw, before = config_snapshot(path)
+        if hashlib.sha256(raw).hexdigest() != revision:
+            raise PermissionConflict('Queue configuration changed; refresh runtime status')
+        cfg = decode_config(raw)
+        selected = runtime.selection(cfg, mode)
+        try:
+            old = runtime.selection(cfg)
+        except runtime.RuntimeError:
+            old = {}  # The configured build is missing; determine rollback from the verified running set.
+        pid = service_command('show')
+        active = service_runtime(store, path, pid)
+        if not active or not active['launcher']:
+            raise QueueError('Migrate the existing Queue service to the stable launcher first')
+        with store.lock():
+            if any(job['status'] in APPROVED_STATES or unresolved_claim(job)
+                   or legacy_resume_pending(store, job)
+                   for job in store.load()['jobs'].values()):
+                raise QueueError('Queue has an approved job or unresolved claim')
+        previous = active['runtime']
+        if previous == selected and old == selected:
+            return
+        if previous != old:
+            if previous is None or runtime.selection(cfg, previous['mode']) != previous:
+                raise QueueError('Running runtime no longer matches an available set; rollback cannot be guaranteed')
+            previous_cfg = {**cfg, 'runtime_mode': previous['mode']}
+            rollback = (json.dumps(previous_cfg, ensure_ascii=False, indent=2) + '\n').encode()
+        else:
+            rollback = raw
+        cfg['runtime_mode'] = mode
+        replacement = (json.dumps(cfg, ensure_ascii=False, indent=2) + '\n').encode()
+        if len(replacement) > 65536:
+            raise QueueError('Updated Queue config would exceed its size limit')
+        if len(rollback) > 65536:
+            raise QueueError('Rollback copy would exceed the Queue configuration limit')
+        require_worker_process_stop()
+        written = False
+        try:
+            service_command('stop')
+            replace_config(path, directory, raw, before, replacement)
+            written = True
+            service_command('start')
+            wait_runtime(store, path, selected)
+        except PermissionRecoveryRequired:
+            raise
+        except (OSError, QueueError, KeyboardInterrupt) as exc:
+            if written:
+                try:
+                    service_command('stop')
+                    latest, info = config_snapshot(path)
+                    if latest != replacement:
+                        raise PermissionConflict('Queue configuration changed during switch')
+                    replace_config(path, directory, latest, info, rollback)
+                except (OSError, QueueError):
+                    raise PermissionRecoveryRequired(
+                        'Runtime switch rollback needs local service/config review') from None
+            try:
+                service_command('start')
+                wait_runtime(store, path, previous)
+            except (OSError, QueueError):
+                raise QueueError('Previous Worker startup could not be verified; check its journal') from None
+            raise QueueError(f'Runtime switch failed. Previous Worker restored. {exc}') from None
+
+
 def worker_ready(cfg, store):
     backend = execution_backend(cfg)
-    if backend == "project-screen" and cfg.get("project_screen_canary") is not True:
+    if backend == "project-screen" and cfg.get("project_screen_canary") is False:
         print("WORKER_READY=NO BACKEND=project-screen IDLE=UNKNOWN")
-        print("Private canary switch disabled; no launch or fallback")
+        print("Project-screen explicitly disabled; no launch or fallback")
         return 2
     codex = Path(cfg["codex_bin"])
     ready = codex.is_file() and os.access(codex, os.X_OK)
@@ -1979,7 +2796,7 @@ def worker_ready(cfg, store):
         idle = False
     print(f"WORKER_READY={'YES' if ready else 'NO'} BACKEND={backend} IDLE={'YES' if idle else 'NO'}")
     if backend == "project-screen":
-        print("STATE=home-local-state CANARY=opt-in PROJECT_SCREEN=automatic-anchor-preclaim")
+        print("STATE=home-local-state PROJECT_SCREEN=automatic-anchor-preclaim")
     if parallel_enabled(cfg):
         print(f"PROJECT_PARALLEL=CANARY CAPACITY={parallel_capacity(cfg)} (per worker)")
     else:
@@ -1988,10 +2805,34 @@ def worker_ready(cfg, store):
     return 0 if ready else 2
 
 
+def watch_poll(api, store, cfg, pool, inflight, attempted=None):
+    added = scan(api, store, cfg)
+    worker_event(store, "poll", backend=execution_backend(cfg))
+    if added and shutil.which("notify-send"):
+        with store.lock():
+            new_jobs = {k: store.load()["jobs"].get(k) for k in added}
+        for key, job in new_jobs.items():
+            if not job:
+                continue
+            title = " ".join(str(job["title"]).split())[:160]
+            summary = "Změna queue"
+            message = f"Byla načtena úloha číslo {key} - {title}"
+            if job["status"] == "preapproved":
+                summary += " – PREAPPROVED"
+                message += "\nÚloha byla předběžně schválena a nevyžaduje ruční potvrzení."
+            try:
+                subprocess.run(["notify-send", "--app-name=g2c queue",
+                                summary, message],
+                               timeout=5, check=False)
+            except (OSError, subprocess.TimeoutExpired):
+                pass
+    run_approved(api, store, cfg, pool=pool, inflight=inflight, attempted=attempted)
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--config", default=str(default_config_path()))
-    parser.add_argument("--repo-root", default=str(Path(__file__).resolve().parent))
+    parser.add_argument("--repo-root")
     sub = parser.add_subparsers(dest="action", required=True)
     init = sub.add_parser("init-config")
     init.add_argument("--repository", default="Pitriss/gpt2codex-queue")
@@ -2009,11 +2850,18 @@ def main(argv=None):
     project_rules.add_argument('--save', action='store_true', help='Read rule rows as JSON from stdin')
     project_rules.add_argument('--revision')
     sub.add_parser("worker-ready", help="Offline readiness and idle diagnostics; no credentials or sessions")
+    sub.add_parser("runtime-status", help="Selected and actual Worker runtime")
+    switch = sub.add_parser("runtime-switch", help="Switch the idle local Worker service")
+    switch.add_argument("mode", choices=("prod", "dev"))
+    switch.add_argument("--revision", required=True)
     sub.add_parser("poll")
     sub.add_parser("list")
     sub.add_parser("list-active", help="Only pending, waiting, blocked and running jobs")
     sub.add_parser("gui-list", help="Full local queue metadata as JSON")
     sub.add_parser("gui-activity", help="Read-only sanitized activity of running project jobs")
+    console = sub.add_parser("gui-console", help="Attach to the verified local Queue console")
+    console.add_argument("number", type=int)
+    console.add_argument("--key")
     for name in ("project-ready", "project-prepare-anchor"):
         project_command = sub.add_parser(name, help="Project-screen canary operator preflight")
         project_command.add_argument("project")
@@ -2048,6 +2896,15 @@ def main(argv=None):
     for name in ("publish-handoff", "handoff-status"):
         hand = sub.add_parser(name, help="Publication-only reconciliation / offline safe preview")
         hand.add_argument("number", type=int)
+    recovery = sub.add_parser('recover-result', help='Verify/adopt a late local project-screen result')
+    recovery.add_argument('number', type=int)
+    recovery.add_argument('--expect-digest', required=True)
+    recovery.add_argument('--apply', action='store_true', help='Adopt verified result and reconcile its correction')
+    pub_artifact = sub.add_parser('publish-artifact', help='Publish one explicit project-relative text file')
+    pub_artifact.add_argument('number', type=int)
+    pub_artifact.add_argument('file')
+    retry_artifacts = sub.add_parser('publish-artifacts', help='Retry only the existing artifact outbox')
+    retry_artifacts.add_argument('number', type=int)
     args = parser.parse_args(argv)
     if args.action == "init-config":
         init_config(args.config, args.repository)
@@ -2056,7 +2913,7 @@ def main(argv=None):
         try:
             if args.save != (args.revision is not None):
                 raise rules.RulesError('Uložení vyžaduje revizi z místního načtení.')
-            cfg = load_config(args.config)
+            cfg = bind_runtime(load_config(args.config))
             if args.project not in cfg['project_roots']:
                 raise rules.RulesError('Projekt není v místním seznamu Queue.')
             rows = None
@@ -2068,7 +2925,8 @@ def main(argv=None):
                 if type(rows) is not list:
                     raise rules.RulesError('Očekávám seznam příkazových pravidel.')
             result = rules.settings(cfg['codex_bin'], secure_project_dir(cfg['project_roots'][args.project]),
-                                    Path(args.repo_root).expanduser().absolute() / '.tmp',
+                                    (runtime.workspace(cfg, args.repo_root) if cfg.get('_runtime')
+                                     else Path(args.repo_root or Path(__file__).resolve().parent).absolute()) / '.tmp',
                                     rows=rows, revision=args.revision)
         except rules.RulesError as exc:
             print(json.dumps({'error': str(exc)}))
@@ -2122,9 +2980,21 @@ def main(argv=None):
             raise QueueError('Private queue config unavailable') from None
         print(json.dumps(result))
         return 0
-    cfg = load_config(args.config)
+    if args.action in ('runtime-status', 'runtime-switch'):
+        path = Path(args.config).expanduser().absolute()
+        raw, _ = config_snapshot(path)
+        root = runtime.workspace(decode_config(raw), args.repo_root)
+        if not (root / '.tmp').is_dir() or not (root / '.log').is_dir():
+            raise QueueError('Queue workspace .tmp/.log unavailable')
+        store = Store(root)
+        if args.action == 'runtime-switch':
+            switch_runtime(path, store, args.mode, args.revision)
+        print(json.dumps(runtime_status(path, store)))
+        return 0
+    cfg = bind_runtime(load_config(args.config))
     cfg['_preapproval_config_path'] = str(Path(args.config).expanduser().absolute())
-    repo_root = Path(args.repo_root).resolve(strict=True)
+    repo_root = (runtime.workspace(cfg, args.repo_root) if cfg.get('_runtime')
+                 else Path(args.repo_root or Path(__file__).resolve().parent).resolve(strict=True))
     if not (repo_root / ".tmp").is_dir() or not (repo_root / ".log").is_dir():
         raise QueueError("Project .tmp/.log managed directories missing; no bootstrap attempted")
     if args.action in ("list", "list-active"):
@@ -2132,6 +3002,9 @@ def main(argv=None):
         return 0
     if args.action == "gui-list":
         gui_list(Store(repo_root))
+        return 0
+    if args.action == "gui-console":
+        gui_console(Store(repo_root), cfg, args.number, args.key)
         return 0
     if args.action == "gui-activity":
         gui_activity(Store(repo_root), cfg)
@@ -2168,6 +3041,11 @@ def main(argv=None):
     if args.action == "handoff-status":
         handoff_status(Store(repo_root), args.number)
         return 0
+    if args.action == 'recover-result':
+        if args.number <= 0 or not re.fullmatch(r'[0-9a-f]{64}', args.expect_digest):
+            raise QueueError('A positive Issue number and full approved digest are required')
+        api = GitHub(read_token(cfg), cfg['repository']) if args.apply else None
+        return 0 if recover_result(api, Store(repo_root), cfg, args.number, args.expect_digest) else 2
     if args.action == "worker-ready":
         return worker_ready(cfg, Store(repo_root))
     if args.action in ("check", "watch", "run-approved", "approve"):
@@ -2199,6 +3077,12 @@ def main(argv=None):
     elif args.action == 'gui-detail':
         gui_detail(api, store, cfg, args.number)
     elif args.action == 'gui-approve':
+        if cfg.get('_runtime'):
+            from gpt2codex_queue_project import registry_config
+            active = service_runtime(store, Path(cfg['_preapproval_config_path']), service_command('show'))
+            if (not active or active.get('runtime') != cfg['_runtime']
+                    or active.get('registry') != str(registry_config(cfg))):
+                raise QueueError('GUI and running Worker runtime or registry differ; check runtime status')
         api.validate_repo()
         gui_approve(api, store, cfg, args.number, args.digest, args.confirmation)
     elif args.action == "run-screen":
@@ -2207,6 +3091,13 @@ def main(argv=None):
         run_approved(api, store, cfg)
     elif args.action == "publish-summary":
         publish_summary(api, store, cfg, args.number, args.file)
+    elif args.action in ('publish-artifact', 'publish-artifacts'):
+        with execution_lock(store), policy_lease(cfg.get('_preapproval_config_path')):
+            current_policy(cfg)
+            try:
+                return 0 if publish_artifacts(api, store, cfg, args.number, getattr(args, 'file', None)) else 2
+            except (documents.DocumentError, OSError, RuntimeError, subprocess.SubprocessError):
+                raise QueueError('Artifact selection or publication failed; verify the registered file and preview') from None
     elif args.action == "publish-handoff":
         return 0 if publish_handoff(api, store, cfg, args.number) else 2
     elif args.action == "watch":
@@ -2219,36 +3110,26 @@ def main(argv=None):
                 fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError:
                 raise QueueError("Another watcher is running") from None
+            current_policy(cfg)
             worker_event(store, "worker_started", backend=execution_backend(cfg))
+            record_runtime(store, cfg, repo_root)
             print("WATCHING private GitHub queue (manual or locally configured preapproval)", flush=True)
-            with contextlib.ExitStack() as stack:
-                pool = (stack.enter_context(ThreadPoolExecutor(
-                    max_workers=parallel_capacity(cfg), thread_name_prefix='g2c-q'))
-                    if parallel_enabled(cfg) else None)
-                inflight = {} if pool is not None else None
+            slots = parallel_capacity(cfg) if parallel_enabled(cfg) else 1
+            # One maintenance thread for publication reconciliation. Admission
+            # counts execution slots separately and never submits above capacity.
+            with ThreadPoolExecutor(max_workers=slots + 1, thread_name_prefix='g2c-q') as pool:
+                inflight, attempted = {}, set()
+                reconciliation = None
                 while True:
+                    if reconciliation is None or reconciliation.done():
+                        if reconciliation is not None:
+                            try:
+                                reconciliation.result()
+                            except (OSError, ValueError, QueueError) as exc:
+                                print(f"HANDOFF_WARNING: {type(exc).__name__}", file=sys.stderr, flush=True)
+                        reconciliation = pool.submit(reconcile_handoffs, api, store, cfg)
                     try:
-                        added = scan(api, store, cfg)
-                        worker_event(store, "poll", backend=execution_backend(cfg))
-                        if added and shutil.which("notify-send"):
-                            with store.lock():
-                                new_jobs = {k: store.load()["jobs"].get(k) for k in added}
-                            for key, job in new_jobs.items():
-                                if not job:
-                                    continue
-                                title = " ".join(str(job["title"]).split())[:160]
-                                summary = "Změna queue"
-                                message = f"Byla načtena úloha číslo {key} - {title}"
-                                if job["status"] == "preapproved":
-                                    summary += " – PREAPPROVED"
-                                    message += "\nÚloha byla předběžně schválena a nevyžaduje ruční potvrzení."
-                                try:
-                                    subprocess.run(["notify-send", "--app-name=g2c queue",
-                                                    summary, message],
-                                                   timeout=5, check=False)
-                                except (OSError, subprocess.TimeoutExpired):
-                                    pass
-                        run_approved(api, store, cfg, pool=pool, inflight=inflight)
+                        watch_poll(api, store, cfg, pool, inflight, attempted)
                     except QueueError as exc:
                         worker_event(store, "poll_failed", backend=execution_backend(cfg))
                         print(f"QUEUE_WARNING: {exc}", file=sys.stderr, flush=True)
@@ -2259,7 +3140,7 @@ def main(argv=None):
 if __name__ == "__main__":
     try:
         sys.exit(main())
-    except QueueError as exc:
+    except (QueueError, runtime.RuntimeError) as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         sys.exit(2)
     except KeyboardInterrupt:

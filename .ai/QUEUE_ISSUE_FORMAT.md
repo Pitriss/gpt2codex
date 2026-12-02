@@ -84,3 +84,36 @@ s jedinečným názvem s příponou `.patch`. Název začíná písmenem ASCII,
 má 120 znaků. Přílohy se načítají jen z explicitních referencí v manifestu
 a z privátního Queue repozitáře. Běžné webové uploady a odkazy v zadání
 tento formát nepodporuje.
+
+## Textové dokumenty
+
+Za případné `### Prilohy` a těsně před `### Zadani` vlož nepovinnou sekci
+`### Dokumenty`. Každý dokument vyžaduje SHA-256 přesných bytů, i při ručním
+schválení. Formát řádků je `artifact:ČÍSLO SHA256` nebo
+`comment:ID SHA256`, mezi hodnotami je jedna mezera. Dokumenty fungují i
+v režimu `read-only` bez projektového opt-in. Platí obvyklé schválení úlohy.
+Dokumenty slouží jako vstup k přečtení. Worker odmítá příponu `.patch`
+a běžné formáty diffu v této sekci. Pro patch použij `### Prilohy`.
+
+Povoleny jsou nejvýše čtyři soubory s různými názvy a příponami `.md`,
+`.txt`, `.json` nebo `.log`. Na soubor připadá nejvýše 128 KiB UTF-8 bez
+binárních a řídicích dat kromě LF, CR a tabulátoru. Celkem nejvýše 512 KiB.
+Při výpočtu SHA-256 zachovej původní konce řádků. Artifact typu `generic`
+musí mít jedinou verzi v témže Issue a ověřeného autora. Komentář má první
+řádek `g2c-document-v1 SOUBOR.md` a druhý řádek tvoří kanonická Base64
+s paddingem bez zalomení. Změny publikuj jako nový artifact nebo komentář.
+
+Worker ověřuje identitu a hash před převzetím úlohy a zkontroluje lokální
+byty před spuštěním. Dokument uloží do `.tmp/issue-N/documents/SOUBOR`
+v registrovaném projektu. Do promptu předá relativní cestu a SHA-256.
+Sandbox úlohy se řídí schválenou politikou projektu.
+
+## Soubory k předání
+
+Požádej výslovně o publikaci konkrétních souborů. Nový strukturovaný report
+obsahuje pole `artifacts` se seznamem jejich cest relativních k projektu,
+případně prázdný seznam. Platí výše uvedený limit a navíc přípona `.patch`.
+Worker po dokončení publikuje soubor a předá odkaz na Issue, číslo artifactu,
+název, typ, velikost a SHA-256 v samostatném komentáři. ChatGPT může soubor
+vyžádat podle čísla Issue a `artifact:N`. Výsledek úlohy i chyba publikace
+mají samostatný stav. Původní krátký handoff má dál limit 6 KiB.

@@ -3,6 +3,7 @@
 #include <QJsonArray>
 #include <QSaveFile>
 #include <QProcessEnvironment>
+#include <fcntl.h>
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <cstring>
@@ -76,17 +77,28 @@ public:
         QJsonObject record{{"version", 1}, {"project_id", project}, {"screen_name", "g2c-" + project}, {"task", "Fixture"},
             {"root", root}, {"full_id", actor->identity.sessionId}, {"pid", int(server)}, {"process_start_ticks", qint64(provenance->ticks)}, {"multiplexer", mux}};
         if (mux == "tmux") {
-            const QString path = state + "/gpt2codex/screen-sessions/tmux-sockets/" + project + ".sock";
-            sockaddr_un address{}; address.sun_family = AF_UNIX;
-            const auto name = QFile::encodeName(path);
-            if (name.size() >= int(sizeof address.sun_path)) { error = "fixture socket path too long"; return {}; }
-            std::memcpy(address.sun_path, name.constData(), name.size() + 1);
+            const auto directory = QFile::encodeName(state + "/gpt2codex/screen-sessions/tmux-sockets");
+            const auto leaf = QFile::encodeName(project + ".sock");
+            const auto path = directory + '/' + leaf;
             const int socket = ::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
-            if (socket < 0) { error = "fixture socket failed errno=" + QString::number(errno); return {}; } sockets.append(socket);
-            if (::bind(socket, reinterpret_cast<sockaddr *>(&address), sizeof address) != 0 || ::chmod(name.constData(), 0600) != 0) {
-                error = "fixture bind failed errno=" + QString::number(errno); return {};
+            if (socket < 0) { error = "fixture socket failed errno=" + QString::number(errno); return {}; }
+            sockets.append(socket);
+            // Bind in the owned directory even when the staged build path
+            // itself is too long for sockaddr_un. The inode stays at path.
+            const int parent = ::open(directory.constData(), O_PATH | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+            if (parent < 0) { error = "fixture socket directory could not be opened"; return {}; }
+            const auto name = "/proc/self/fd/" + QByteArray::number(parent) + '/' + leaf;
+            sockaddr_un address{}; address.sun_family = AF_UNIX;
+            if (name.size() >= int(sizeof address.sun_path)) {
+                ::close(parent); error = "fixture socket name too long"; return {};
             }
-            struct stat st{}; if (::lstat(name.constData(), &st) != 0) { return {}; }
+            std::memcpy(address.sun_path, name.constData(), name.size() + 1);
+            const int bound = ::bind(socket, reinterpret_cast<sockaddr *>(&address), sizeof address);
+            const int bindError = errno;
+            ::close(parent);
+            if (bound != 0) { error = "fixture bind failed errno=" + QString::number(bindError); return {}; }
+            struct stat st{};
+            if (::chmod(path.constData(), 0600) != 0 || ::lstat(path.constData(), &st) != 0) { return {}; }
             record.insert("tmux", QJsonObject{{"server_pid", int(server)}, {"session_id", "$0"}, {"created", 12345},
                 {"socket_dev", qint64(st.st_dev)}, {"socket_ino", qint64(st.st_ino)}});
         }

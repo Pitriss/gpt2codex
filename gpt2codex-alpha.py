@@ -35,6 +35,8 @@ HELPERS = [
     'gpt2codex_queue_project.py',
     'gpt2codex_queue_screen.py',
     'gpt2codex_queue_recovery.py',
+    'gpt2codex_queue_runtime.py',
+    'gpt2codex_queue_documents.py',
 ]
 
 
@@ -176,6 +178,7 @@ def inspect_deb(deb, expected_arch):
         for name in HELPERS:
             if name == 'gpt2codex-github-queue.py' or name.startswith('gpt2codex_queue_'):
                 assert (unpacked/'usr/share/gpt2codex'/name).is_file(), 'missing Queue helper: ' + name
+        assert (unpacked/'usr/share/doc/gpt2codex/examples/gpt2codex-github-queue.service.example').is_file(), 'missing Queue service example'
         docs = unpacked/'usr/share/doc/gpt2codex'
         assert any((docs/name).is_file() for name in (
             'gpt2codex-github-queue-README.md', 'gpt2codex-github-queue-README.md.gz'

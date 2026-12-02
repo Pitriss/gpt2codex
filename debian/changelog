@@ -1,3 +1,14 @@
+gpt2codex (0.1.5) unstable; urgency=medium
+
+  * Default new Queue configurations to project-screen and keep polling
+    during execution. Respect explicit backend and parallel capacity settings.
+  * Attach Queue Console to verified live windows with both Qt backends.
+    Finish legacy screen jobs without launching an interactive Codex.
+  * Support verified document attachments in both directions and a stable
+    launcher for installed PROD and local DEV.
+
+ -- Pitriss <5106460+Pitriss@users.noreply.github.com>  Wed, 02 Dec 2026 08:24:29 +0100
+
 gpt2codex (0.1.4) unstable; urgency=medium
 
   * Add opt-in Queue preapproval and native network and filesystem profiles
