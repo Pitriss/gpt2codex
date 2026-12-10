@@ -2023,50 +2023,55 @@ def app_report_path(store, job):
     return store.log_dir / f"handoff-{job['number']}-{job['handoff_nonce']}.final.json"
 
 
-def app_report(store, job, text, *, audit=None):
-    def rejected(reason):
-        if audit is not None:
-            audit(reason)
-        return False
-
+def validate_app_report(job, text):
     if not text:
-        return rejected('missing_final_answer')
+        raise handoff.ReportRejected('missing_final_answer')
     try:
         raw = text.encode('utf-8')
     except UnicodeError:
-        return rejected('report_encoding')
+        raise handoff.ReportRejected('report_encoding') from None
     if len(raw) > handoff.MAX_REPORT:
-        return rejected('report_size')
+        raise handoff.ReportRejected('report_size')
     try:
         answer = json.loads(raw, object_pairs_hook=unique_object)
         handoff.validate_report(job, answer)
         _, diagnostic = handoff.project_report({**job, 'status': 'done', 'exit_code': 0}, answer)
-        if not handoff.has_detail(diagnostic):
-            return rejected(diagnostic)
-    except handoff.ReportRejected as exc:
-        return rejected(str(exc))
+    except handoff.ReportRejected:
+        raise
     except (QueueError, TypeError, ValueError, KeyError, RecursionError):
-        return rejected('report_format')
+        raise handoff.ReportRejected('report_format') from None
+    return raw, diagnostic
+
+
+def write_app_report(store, job, raw):
     path = app_report_path(store, job)
-    try:
-        with tempfile.NamedTemporaryFile(dir=path.parent, prefix=path.name + '.', delete=False) as report:
-            try:
-                report.write(raw)
-                report.flush()
-                os.fsync(report.fileno())
-                os.replace(report.name, path)
-            finally:
-                Path(report.name).unlink(missing_ok=True)
-        fd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+    with tempfile.NamedTemporaryFile(dir=path.parent, prefix=path.name + '.', delete=False) as report:
         try:
-            os.fsync(fd)
+            report.write(raw)
+            report.flush()
+            os.fsync(report.fileno())
+            os.replace(report.name, path)
         finally:
-            os.close(fd)
+            Path(report.name).unlink(missing_ok=True)
+    fd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    return path
+
+
+def app_report(store, job, text, *, audit=None):
+    try:
+        raw, diagnostic = validate_app_report(job, text)
+        write_app_report(store, job, raw)
+    except handoff.ReportRejected as exc:
+        diagnostic = str(exc)
     except OSError:
-        return rejected('report_write')
+        diagnostic = 'report_write'
     if audit is not None:
         audit(diagnostic)
-    return True
+    return handoff.has_detail(diagnostic)
 
 
 def verify_app_job(cfg, store, job, *, observe=False):
@@ -2837,8 +2842,24 @@ def _execute_claimed(api, store, cfg, number, backend, leases, locked_project):
     return finalize_job(api, store, cfg, number, status, exit_code, report_path)
 
 
+def prepare_finished_job(cfg, claimed, status, exit_code, report_path):
+    finished = copy.deepcopy(claimed)
+    finished.update(status=status, exit_code=exit_code, finished_at=int(time.time()))
+    if finished.get('handoff_version') == 1:
+        def prepare_artifacts(report):
+            prepare_artifact_outbox(cfg, finished, report)
+
+        body, diagnostic = handoff.render(
+            finished, report_path, on_artifacts=prepare_artifacts if status != 'unknown' else None)
+        finished['handoff'] = {'phase': 'pending', 'body': body,
+                               'report_diagnostic': diagnostic,
+                               'diagnostic': 'publication_pending', 'attempts': 0}
+    if finished.get('backend') == app_server.BACKEND:
+        finished['app_receipt'] = 'pending'
+    return finished
+
+
 def finalize_job(api, store, cfg, number, status, exit_code, report_path):
-    result_known = status != 'unknown'
     with store.lock():
         claimed = store.load()["jobs"].get(str(number))
     item = claimed or {}
@@ -2847,19 +2868,7 @@ def finalize_job(api, store, cfg, number, status, exit_code, report_path):
     if backend == app_server.BACKEND and claimed['status'] in ('done', 'failed', 'discarded'):
         return claimed['exit_code']
     if claimed and claimed["status"] == "running":
-        finished = copy.deepcopy(claimed)
-        finished.update(status=status, exit_code=exit_code, finished_at=int(time.time()))
-        if finished.get("handoff_version") == 1:
-            def prepare_artifacts(report):
-                prepare_artifact_outbox(cfg, finished, report)
-
-            body, diagnostic = handoff.render(
-                finished, report_path, on_artifacts=prepare_artifacts if result_known else None)
-            finished["handoff"] = {"phase": "pending", "body": body,
-                                   "report_diagnostic": diagnostic,
-                                   "diagnostic": "publication_pending", "attempts": 0}
-        if backend == app_server.BACKEND:
-            finished['app_receipt'] = 'pending'
+        finished = prepare_finished_job(cfg, claimed, status, exit_code, report_path)
         with store.lock():
             state = store.load()
             if state["jobs"].get(str(number)) == claimed:
@@ -2872,6 +2881,13 @@ def finalize_job(api, store, cfg, number, status, exit_code, report_path):
         print(f"WARNING #{number}: claim changed during execution; local review required", file=sys.stderr)
         return exit_code
     worker_event(store, "turn_completed" if status == "done" else "unknown" if status == "unknown" else "failed", number, backend, item["mode"])
+    publish_finished_job(api, store, cfg, finished)
+    print(f"FINISHED #{number} status={status} exit={exit_code}")
+    return exit_code
+
+
+def publish_finished_job(api, store, cfg, item):
+    number, status, backend = item['number'], item['status'], item.get('backend')
     if status in ('done', 'failed') and item.get('handoff_nonce'):
         try:
             publish_artifacts(api, store, cfg, number)
@@ -2881,7 +2897,7 @@ def finalize_job(api, store, cfg, number, status, exit_code, report_path):
         if backend == app_server.BACKEND:
             publish_app_receipt(api, store, cfg, number)
         else:
-            api.comment(number, result_receipt(cfg, {**item, 'status': status, 'exit_code': exit_code}))
+            api.comment(number, result_receipt(cfg, item))
             api.close(number)
     except QueueError:
         print(f"WARNING #{number}: local result saved; GitHub receipt update failed", file=sys.stderr)
@@ -2890,8 +2906,6 @@ def finalize_job(api, store, cfg, number, status, exit_code, report_path):
             publish_handoff(api, store, cfg, number)
         except QueueError as exc:
             print(f"HANDOFF #{number}: {exc}", file=sys.stderr, flush=True)
-    print(f"FINISHED #{number} status={status} exit={exit_code}")
-    return exit_code
 
 
 def result_receipt(cfg, job):
@@ -2909,6 +2923,8 @@ def publish_app_receipt(api, store, cfg, number):
         issue = api.issue(number)
         if (issue.get('id'), issue.get('number')) != (job['id'], number):
             raise QueueError('App-server receipt Issue identity mismatch')
+        if job.get('app_report_recovered'):
+            check_recovery_issue(issue, cfg, job)
         note = result_receipt(cfg, job)
         if job['app_receipt'] == 'pending':
             job['app_receipt'] = 'posting'
@@ -3272,6 +3288,8 @@ def publish_artifacts(api, store, cfg, number, path=None):
         if (not isinstance(issue, dict) or issue.get('number') != number or issue.get('id') != job['id']
                 or issue.get('state') not in ('open', 'closed')):
             raise QueueError('Artifact Issue identity unavailable or changed')
+        if job.get('app_report_recovered'):
+            check_recovery_issue(issue, cfg, job)
         require_attachment_repository(api, issue, cfg)
         request = parse_issue({**issue, 'state': 'open'}, cfg)
         if not request or (request['project'], request['author']) != (job['project'], job['author']):
@@ -3368,6 +3386,158 @@ def check_recovery_issue(issue, cfg, job):
     if not request or (request['id'], request['number'], request['digest']) != (
             job['id'], job['number'], job.get('request_body_digest', job['digest'])):
         raise QueueError('Issue request changed; recovery publication refused')
+
+
+def original_app_answer(sessions, job, thread, turn):
+    """Read the original rollout without opening a Codex connection."""
+    limit = 256 * 1024 * 1024
+    try:
+        paths = sessions.rglob(f'rollout-*-{thread}.jsonl')
+        path = next(paths, None)
+        if path is None or next(paths, None) is not None:
+            raise QueueError('Original Codex session is missing or ambiguous')
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(fd, 'rb') as stream:
+            before = os.fstat(stream.fileno())
+            if (not stat.S_ISREG(before.st_mode) or before.st_uid != os.getuid()
+                    or before.st_mode & 0o022 or before.st_nlink != 1
+                    or before.st_size > limit):
+                raise QueueError('Original Codex session file is unsafe or oversized')
+            started = completed = prompt_verified = False
+            answer = None
+            consumed = 0
+            lines = iter(lambda: stream.readline(MAX_RESPONSE + 1), b'')
+            for index, line in enumerate(lines):
+                consumed += len(line)
+                if consumed > limit or len(line) > MAX_RESPONSE or not line.endswith(b'\n'):
+                    raise QueueError('Original Codex session is oversized or incomplete')
+                row = json.loads(line.decode('utf-8'), object_pairs_hook=unique_object)
+                kind, payload = row['type'], row['payload']
+                if index == 0 or kind == 'session_meta':
+                    if (index != 0 or kind != 'session_meta'
+                            or (payload['id'], payload['cwd']) != (thread, job['artifact_root'])):
+                        raise QueueError('Original Codex session thread or project mismatch')
+                elif kind == 'turn_context':
+                    if (payload.get('turn_id'), payload.get('cwd')) != (turn, job['artifact_root']):
+                        raise QueueError('Original Codex turn context does not match the Queue claim')
+                elif kind == 'event_msg':
+                    event = payload.get('type')
+                    if event in ('task_started', 'task_complete') and payload.get('root_turn_id', turn) != turn:
+                        raise QueueError('Original Codex session event is not from the root turn')
+                    if event == 'task_started':
+                        if started or payload.get('turn_id') != turn:
+                            raise QueueError('Original Codex session has a different or additional turn')
+                        started = True
+                    elif event == 'task_complete':
+                        if not started or completed or payload.get('turn_id') != turn:
+                            raise QueueError('Original Codex session completion does not match the turn')
+                        completed = True
+                        answer = payload.get('last_agent_message')
+                    elif event == 'turn_aborted':
+                        raise QueueError('Original Codex session has an aborted turn')
+                elif kind == 'response_item' and started and not completed:
+                    if payload.get('type') == 'message' and payload.get('role') == 'user':
+                        for item in payload['content']:
+                            if item.get('type') == 'input_text' and hashlib.sha256(
+                                    item['text'].encode('utf-8')).hexdigest() == job['app_prompt_digest']:
+                                prompt_verified = True
+            after = path.lstat()
+            if any(getattr(before, field) != getattr(after, field) for field in
+                   ('st_dev', 'st_ino', 'st_size', 'st_ctime_ns', 'st_mtime_ns')):
+                raise QueueError('Original Codex session changed while being read')
+    except (OSError, ValueError, TypeError, KeyError, AttributeError, RecursionError):
+        raise QueueError('Original Codex session evidence is unreadable or malformed') from None
+    if not completed or not isinstance(answer, str) or not answer:
+        raise QueueError('Original Codex task_complete does not contain a final answer')
+    if not prompt_verified:
+        raise QueueError('Original Codex prompt digest does not match the Queue claim')
+    return answer
+
+
+def recover_app_report(api, store, cfg, number, digest, thread, turn, sessions):
+    """Preview or adopt one completed original turn without entering the execution path."""
+    try:
+        app_server.identifier(thread)
+        app_server.identifier(turn)
+    except app_server.AppServerError:
+        raise QueueError('Full App-server thread and turn UUIDs are required') from None
+    key = str(number)
+    # State files are replaced atomically. Preview needs neither a writable
+    # state lock nor any credentials.
+    claim = store.load()['jobs'].get(key)
+    if (not claim or claim.get('backend') != app_server.BACKEND
+            or claim.get('number') != number or claim.get('digest') != digest
+            or claim.get('worker_host') != cfg['worker_hostname']
+            or claim.get('project') not in cfg['project_roots']
+            or claim.get('handoff_version') != 1
+            or not re.fullmatch(r'[0-9a-f]{32}', claim.get('handoff_nonce') or '')
+            or not re.fullmatch(r'[0-9a-f]{64}', claim.get('app_prompt_digest') or '')
+            or claim.get('app_claim') != app_claim_binding(claim)):
+        raise QueueError('Exact Issue digest and local App-server claim required')
+    cwd = secure_project_dir(cfg['project_roots'][claim['project']])
+    if claim.get('artifact_root') != cwd or claim.get('app_root') != app_root_identity(cwd):
+        raise QueueError('App-server claim project changed')
+    snapshot = claim.get('app_turn_state', {})
+    if snapshot.get('thread') != thread or claim.get('thread_id') != thread:
+        raise QueueError('Queue claim thread mismatch')
+    adopted = claim['status'] == 'done' and claim.get('app_report_recovered') == turn
+    expected = 'completed' if adopted else 'waiting_report'
+    if ((not adopted and claim['status'] != 'waiting_report')
+            or snapshot.get('outcome') != expected or snapshot.get('active') is not None
+            or snapshot.get('pending') is not False or snapshot.get('rejected') is not False
+            or claim.get('app_operator_request') or claim.get('app_closed_turn')
+            or snapshot.get('turns') != [{'id': turn, 'origin': 'queue', 'outcome': expected}]):
+        raise QueueError('Queue claim must match the original terminal turn with no active or pending turn')
+
+    def verified_report():
+        try:
+            private_dir(store.log_dir, create=False)
+        except OSError:
+            raise QueueError('Private Queue report directory unavailable') from None
+        answer = original_app_answer(sessions, claim, thread, turn)
+        try:
+            return validate_app_report(claim, answer)
+        except handoff.ReportRejected as exc:
+            raise QueueError(f'Original Codex report rejected: {exc}') from None
+
+    if api is None:
+        diagnostic = claim['handoff']['report_diagnostic'] if adopted else verified_report()[1]
+        if store.load()['jobs'].get(key) != claim:
+            raise QueueError('Queue claim changed during preview; retry')
+        print(f"REPORT RECOVERY #{number}: {diagnostic} ({'already adopted' if adopted else 'preview only'})")
+        return True
+
+    with project_execution_lock(store, claim['project']):
+        api.validate_repo()
+        check_recovery_issue(api.issue(number), cfg, claim)
+        if not adopted:
+            raw, _ = verified_report()
+            with store.lock():
+                state = store.load()
+                if state['jobs'].get(key) != claim:
+                    raise QueueError('Queue claim changed during recovery; retry')
+                try:
+                    private_dir(store.log_dir, create=False)
+                    path = write_app_report(store, claim, raw)
+                except OSError:
+                    raise QueueError('Could not save the recovered App-server report') from None
+                finished = prepare_finished_job(cfg, claim, 'done', 0, path)
+                if not handoff.has_detail(finished['handoff']['report_diagnostic']):
+                    raise QueueError('Saved report could not be verified for the handoff')
+                finished['app_turn_state']['outcome'] = 'completed'
+                finished['app_turn_state']['turns'][0]['outcome'] = 'completed'
+                finished['app_report_recovered'] = turn
+                state['jobs'][key] = finished
+                try:
+                    store.save(state)
+                except OSError:
+                    raise QueueError('Could not commit App-server report recovery to Queue state') from None
+            worker_event(store, 'turn_completed', number, app_server.BACKEND, claim['mode'])
+        publish_finished_job(api, store, cfg, claim if adopted else finished)
+    current = store.load()['jobs'][key]
+    published = (current['app_receipt'] == 'closed' and current['handoff']['phase'] == 'published')
+    print(f"REPORT RECOVERY #{number}: {'published' if published else 'saved; publication pending'}")
+    return published
 
 
 def recover_result(api, store, cfg, number, digest):
@@ -3472,12 +3642,13 @@ def publish_handoff(api, store, cfg, number):
 
 def deliver_handoff(api, cfg, store, job, out, save, *, original=None):
     number = job['number']
+    recovery = original is not None or job.get('previous_unknown') or job.get('app_report_recovered')
     try:
         api.validate_repo()
         issue = api.issue(number)  # Standard handoffs also allow subsequently edited issues.
         if not isinstance(issue, dict) or issue.get("id") != job["id"] or issue.get("number") != number:
             raise QueueError("Issue identity mismatch")
-        if original is not None or job.get('previous_unknown'):
+        if recovery:
             check_recovery_issue(issue, cfg, job)
         actor = api.actor_id()
         # Consume ALL pages before deciding absence. A lookalike from another
@@ -3501,7 +3672,7 @@ def deliver_handoff(api, cfg, store, job, out, save, *, original=None):
             save()
             print(f"HANDOFF #{number}: delivery unknown; reconciliation only", file=sys.stderr)
             return False
-        if original is not None or job.get('previous_unknown'):
+        if recovery:
             check_recovery_issue(api.issue(number), cfg, job)
         out["phase"] = "posting"
         out["attempts"] += 1
@@ -3997,6 +4168,12 @@ def main(argv=None):
     recovery.add_argument('number', type=int)
     recovery.add_argument('--expect-digest', required=True)
     recovery.add_argument('--apply', action='store_true', help='Adopt verified result and reconcile its correction')
+    app_recovery = sub.add_parser('recover-app-report', help='Preview or adopt a completed original App-server report')
+    app_recovery.add_argument('number', type=int)
+    app_recovery.add_argument('--expect-digest', required=True)
+    app_recovery.add_argument('--expect-thread', required=True)
+    app_recovery.add_argument('--expect-turn', required=True)
+    app_recovery.add_argument('--apply', action='store_true', help='Save the verified report and finalize the Issue')
     correction = sub.add_parser('correct-handoff', help='Preview or publish a correction of a published fallback')
     correction.add_argument('number', type=int)
     correction.add_argument('--expect-digest', required=True)
@@ -4094,7 +4271,8 @@ def main(argv=None):
         return 0
     # This operator-only publication command may run from a patched checkout
     # with the selected workspace while the installed worker stays in place.
-    cfg = bind_runtime(load_config(args.config), require_local=args.action != 'correct-handoff')
+    cfg = bind_runtime(load_config(args.config),
+                       require_local=args.action not in ('correct-handoff', 'recover-app-report'))
     cfg['_preapproval_config_path'] = str(Path(args.config).expanduser().absolute())
     repo_root = (runtime.workspace(cfg, args.repo_root) if cfg.get('_runtime')
                  else Path(args.repo_root or Path(__file__).resolve().parent).resolve(strict=True))
@@ -4155,6 +4333,14 @@ def main(argv=None):
             raise QueueError('A positive Issue number and full approved digest are required')
         api = GitHub(read_token(cfg), cfg['repository']) if args.apply else None
         return 0 if recover_result(api, Store(repo_root), cfg, args.number, args.expect_digest) else 2
+    if args.action == 'recover-app-report':
+        if args.number <= 0 or not re.fullmatch(r'[0-9a-f]{64}', args.expect_digest):
+            raise QueueError('A positive Issue number and full approved digest are required')
+        api = GitHub(read_token(cfg), cfg['repository']) if args.apply else None
+        sessions = Path(os.environ.get('CODEX_HOME') or Path.home() / '.codex') / 'sessions'
+        return 0 if recover_app_report(api, Store(repo_root, publication_only=True), cfg,
+                                       args.number, args.expect_digest, args.expect_thread,
+                                       args.expect_turn, sessions) else 2
     if args.action == "worker-ready":
         return worker_ready(cfg, Store(repo_root))
     if args.action in ("check", "watch", "run-approved", "approve"):

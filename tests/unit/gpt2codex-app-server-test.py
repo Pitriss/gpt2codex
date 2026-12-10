@@ -1324,6 +1324,178 @@ base = importlib.util.module_from_spec(base_spec)
 base_spec.loader.exec_module(base)
 
 
+class AppReportRecoveryTest(unittest.TestCase):
+    def setUp(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        self.store = worker.Store.__new__(worker.Store)
+        self.store.tmp_dir = self.store.log_dir = self.store.state_dir = root
+        self.store.file, self.store.lockfile = root / 'state.json', root / 'state.lock'
+        self.cfg = {'project_roots': {'fixture': str(root)}, 'worker_hostname': 'fixture',
+                    'allowed_authors': ['fixture'], 'repository': 'fixture/queue'}
+        self.issue = {'number': 13, 'id': 113, 'title': '[g2c] fixture', 'state': 'open',
+                      'user': {'login': 'fixture'},
+                      'body': '### Projekt\n\nfixture\n\n### Rezim\n\nread-only\n\n### Zadani\n\nFixture.'}
+        self.prompt = 'The approved Queue prompt.'
+        self.job = {
+            **worker.compact(worker.parse_issue(self.issue, self.cfg)),
+            'status': 'waiting_report', 'backend': app.BACKEND, 'worker_host': 'fixture',
+            'handoff_nonce': 'b' * 32, 'handoff_version': 1, 'handoff_artifacts_required': True,
+            'artifact_root': str(root), 'app_root': worker.app_root_identity(root),
+            'app_prompt_digest': worker.hashlib.sha256(self.prompt.encode()).hexdigest(),
+            'thread_id': THREAD, 'app_turn_state': {
+                'thread': THREAD, 'active': None, 'pending': False, 'rejected': False,
+                'turns': [{'id': OTHER, 'origin': 'queue', 'outcome': 'waiting_report'}],
+                'outcome': 'waiting_report',
+            },
+        }
+        self.job['app_claim'] = worker.app_claim_binding(self.job)
+        self.report = worker.app_report_path(self.store, self.job)
+        self.store.save({'version': 1, 'jobs': {'13': self.job}})
+        self.answer = dict.fromkeys(handoff.FIELDS, [])
+        self.answer.update(issue=13, request_sha256=self.job['digest'], run_nonce=self.job['handoff_nonce'],
+                           implemented=['Dokončeno.', 'Odmítnutá\npoložka.'], artifacts=[])
+        self.sessions = root / 'sessions'
+        self.sessions.mkdir()
+        self.rollout = self.sessions / f'rollout-fixture-{THREAD}.jsonl'
+        self.api = mock.Mock()
+        self.api.issue.side_effect = lambda _: copy.deepcopy(self.issue)
+        self.api.close.side_effect = lambda _: self.issue.update(state='closed')
+        self.api.actor_id.return_value = 123
+        self.api.issue_comments.return_value = []
+        self.output = self.enterContext(contextlib.redirect_stdout(io.StringIO()))
+
+    def write_rollout(self, *, session_thread=THREAD, complete_turn=OTHER, prompt=None, extra=()):
+        records = [
+            ('session_meta', {'id': session_thread, 'cwd': self.job['artifact_root']}),
+            ('event_msg', {'type': 'task_started', 'turn_id': OTHER}),
+            ('turn_context', {'turn_id': OTHER, 'cwd': self.job['artifact_root']}),
+            ('response_item', {'type': 'message', 'role': 'user', 'content': [
+                {'type': 'input_text', 'text': self.prompt if prompt is None else prompt}]}),
+            ('event_msg', {'type': 'task_complete', 'turn_id': complete_turn,
+                           'last_agent_message': json.dumps(self.answer)}),
+            *extra,
+        ]
+        self.rollout.write_text(''.join(json.dumps({'type': kind, 'payload': payload}) + '\n'
+                                        for kind, payload in records))
+        self.rollout.chmod(0o600)
+
+    def recover(self, api=None, *, digest=None, thread=THREAD, turn=OTHER):
+        return worker.recover_app_report(api, self.store, self.cfg, 13, digest or self.job['digest'],
+                                         thread, turn, self.sessions)
+
+    def assert_preview_refused(self, reason, **expected):
+        snapshot = self.store.file.read_bytes()
+        with self.assertRaisesRegex(worker.QueueError, reason):
+            self.recover(**expected)
+        self.assertEqual(self.store.file.read_bytes(), snapshot)
+        self.assertFalse(self.report.exists())
+        self.assertFalse(self.store.lockfile.exists())
+
+    def test_preview_is_read_only_and_keeps_partial_diagnostic(self):
+        self.write_rollout()
+        (self.store.state_dir / '.tmp').mkdir()
+        (self.store.state_dir / '.log').mkdir()
+        snapshot = self.store.file.read_bytes()
+        files = set(self.store.state_dir.rglob('*'))
+        with mock.patch.object(worker, 'load_config', return_value=self.cfg), \
+                mock.patch.object(worker, 'Store', return_value=self.store), \
+                mock.patch.object(worker, 'read_token') as token, \
+                mock.patch.object(worker, 'GitHub') as github, \
+                mock.patch.dict(worker.os.environ, {'CODEX_HOME': str(self.sessions.parent)}):
+            argv = ['--repo-root', str(self.store.state_dir), 'recover-app-report', '13',
+                    '--expect-digest', self.job['digest'], '--expect-thread', THREAD, '--expect-turn', OTHER]
+            self.assertEqual(worker.main(argv), 0)
+        token.assert_not_called()
+        github.assert_not_called()
+        self.assertEqual(self.store.file.read_bytes(), snapshot)
+        self.assertEqual(set(self.store.state_dir.rglob('*')), files)
+        self.assertIn('structured_report_partial:text_syntax:implemented:1 (preview only)', self.output.getvalue())
+
+    def test_mismatched_queue_identity_is_refused(self):
+        self.write_rollout()
+        self.assert_preview_refused('Exact Issue digest', digest='c' * 64)
+        self.assert_preview_refused('Queue claim thread mismatch', thread=OTHER)
+        self.assert_preview_refused('original terminal turn', turn=THREAD)
+
+    def test_mismatched_rollout_thread_turn_and_prompt_are_refused(self):
+        for kwargs, error in (
+                ({'session_thread': OTHER}, 'session thread or project mismatch'),
+                ({'complete_turn': THREAD}, 'completion does not match'),
+                ({'prompt': 'Different prompt.'}, 'prompt digest does not match'),
+                ({'extra': [('event_msg', {'type': 'task_started', 'turn_id': THREAD})]}, 'additional turn'),
+                ({'extra': [('event_msg', {'type': 'task_complete', 'turn_id': OTHER})]}, 'completion does not match')):
+            with self.subTest(kwargs=kwargs):
+                self.write_rollout(**kwargs)
+                self.assert_preview_refused(error)
+
+    def test_mismatched_report_issue_digest_and_nonce_are_refused(self):
+        for key, value in (('issue', 14), ('request_sha256', 'c' * 64), ('run_nonce', 'c' * 32)):
+            with self.subTest(key=key), mock.patch.dict(self.answer, {key: value}):
+                self.write_rollout()
+                self.assert_preview_refused('report rejected: identity')
+
+    def test_active_pending_and_operator_intent_are_refused(self):
+        self.write_rollout()
+        for field, value in (('active', OTHER), ('pending', True), ('app_operator_request', 'resume')):
+            job = copy.deepcopy(self.job)
+            target = job if field == 'app_operator_request' else job['app_turn_state']
+            target[field] = value
+            with self.subTest(field=field):
+                self.store.save({'version': 1, 'jobs': {'13': job}})
+                self.assert_preview_refused('no active or pending turn')
+
+    def test_apply_finalizes_once_and_keeps_original_report(self):
+        self.write_rollout()
+        with mock.patch.object(app.Session, 'start') as start, \
+                mock.patch.object(app.ProjectServer, '__init__') as endpoint, \
+                mock.patch.object(worker, 'write_app_report', wraps=worker.write_app_report) as write:
+            self.assertTrue(self.recover(self.api))
+            state = self.store.file.read_bytes()
+            self.assertTrue(self.recover(self.api))
+            self.assertEqual(self.store.file.read_bytes(), state)
+            self.assertTrue(self.recover())
+        start.assert_not_called()
+        endpoint.assert_not_called()
+        write.assert_called_once()
+        self.api.close.assert_called_once_with(13)
+        self.assertEqual(self.api.comment.call_count, 2)
+        job = self.store.load()['jobs']['13']
+        self.assertEqual((job['status'], job['exit_code'], job['app_receipt']), ('done', 0, 'closed'))
+        self.assertEqual(job['app_turn_state']['turns'][0]['outcome'], 'completed')
+        self.assertEqual(job['handoff']['phase'], 'published')
+        self.assertIn(r'Dokončeno\.', job['handoff']['body'])
+        self.assertNotIn('Odmítnutá', job['handoff']['body'])
+        self.assertEqual(handoff.read_report(self.report), self.answer)
+        self.assertEqual(job['app_claim'], self.job['app_claim'])
+
+    def test_apply_checks_remote_issue_and_retries_publication_only(self):
+        self.write_rollout()
+        with mock.patch.dict(self.issue, {'body': self.issue['body'] + ' Changed.'}):
+            with self.assertRaisesRegex(worker.QueueError, 'Issue request changed'):
+                self.recover(self.api)
+        self.assertFalse(self.report.exists())
+        self.api.comment.assert_not_called()
+        self.api.comment.side_effect = [None, worker.PostRejected('fixture'), None]
+        self.assertFalse(self.recover(self.api))
+        with mock.patch.object(worker, 'write_app_report') as write:
+            self.assertTrue(self.recover(self.api))
+        write.assert_not_called()
+        self.assertEqual(self.api.comment.call_count, 3)
+        self.api.close.assert_called_once_with(13)
+
+    def test_apply_can_retry_after_report_write_before_durable_settlement(self):
+        self.write_rollout()
+        before = self.store.file.read_bytes()
+        with mock.patch.object(self.store, 'save', side_effect=OSError):
+            with self.assertRaisesRegex(worker.QueueError, 'Could not commit'):
+                self.recover(self.api)
+        self.assertEqual(self.store.file.read_bytes(), before)
+        self.assertEqual(handoff.read_report(self.report), self.answer)
+        self.api.comment.assert_not_called()
+        self.api.close.assert_not_called()
+        self.assertTrue(self.recover(self.api))
+
+
 class ApprovedAttachmentTest(unittest.TestCase):
     setUp = base.PatchAttachmentTests.setUp
     fixture = base.PatchAttachmentTests.fixture

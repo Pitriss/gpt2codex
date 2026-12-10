@@ -420,6 +420,24 @@ výsledku. Chybějící nebo neověřitelný původní JSON odmítne první opra
 s pevným důvodem. Oprava nepotřebuje přepnutí runtime, spuštění Codexu ani
 publikaci artefaktů.
 
+### Obnova reportu App Serveru ve stavu waiting_report
+
+Na původním hostu zadejte číslo Issue, celý schválený otisk požadavku,
+UUID vlákna a UUID původního turnu.
+
+```sh
+python3 -E -s -B ./gpt2codex-github-queue.py recover-app-report N --expect-digest SHA --expect-thread THREAD --expect-turn TURN
+python3 -E -s -B ./gpt2codex-github-queue.py recover-app-report N --expect-digest SHA --expect-thread THREAD --expect-turn TURN --apply
+```
+
+První příkaz ověří místní claim, původní prompt a událost `task_complete`
+v historii Codexu. Vypíše výsledek kontroly včetně diagnostiky vynechaných
+položek. Preview pracuje pouze s místními daty a bez zápisu.
+
+Volba `--apply` navíc ověří požadavek na GitHubu, uloží report a dokončí
+standardní vypořádání Issue a handoff. Opakované volání pokračuje v případné
+nedokončené publikaci z uloženého stavu. Příkaz funguje bez spuštění Codexu.
+
 ### Recovery shrnutí pro UNKNOWN App Server claim
 
 Z ověřeného checkoutu na původním hostu lze zobrazit úplný náhled komentáře
