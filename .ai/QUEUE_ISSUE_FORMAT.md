@@ -1,3 +1,19 @@
+# Formát Queue Issue
+
+Titulek začíná přesně `[g2c] ` včetně mezery. V těle jsou povinné sekce
+`### Projekt`, `### Rezim` a `### Zadani` v tomto pořadí a bez dalšího
+úvodního textu. Použij přesné nadpisy bez diakritiky a prázdný řádek pod
+každým nadpisem. V ukázce nahraď `txt-proc` přesným lokálním Project ID
+povoleným v Queue. Režim je právě `read-only` nebo `workspace-write`
+podle potřeb úlohy a místní politiky. Zadání musí být neprázdné a samostatné,
+nejvýše 12 000 bytů UTF-8. Hodnotu `No response` worker odmítá. Celé tělo
+Issue má limit 13 024 bytů UTF-8.
+Při použití nepovinných sekcí je jejich pořadí `Schvaleni`, `Prilohy`,
+`Dokumenty`, vždy za režimem a před zadáním.
+
+## Vzor těla
+
+```markdown
 ### Projekt
 
 txt-proc
@@ -25,6 +41,7 @@ Jak ověřit výsledek.
 
 #### Definition of Done
 Podmínky dokončení.
+```
 
 ## Nepovinné předběžné schválení
 

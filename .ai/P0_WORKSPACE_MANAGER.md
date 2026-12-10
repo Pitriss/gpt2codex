@@ -104,3 +104,41 @@ existing `AGENTS.md`, project context and local Git identity. See
 `P0_EXISTING_PROJECTS.md` for safe dry-run, conflict handling and per-project
 configuration. The original P0-E `bootstrap` behavior for `gpt2codex` is
 unchanged.
+
+## Optional Queue documentation
+
+Local `workspace bootstrap` and `workspace adopt` add a managed Queue
+discovery block to `AGENTS.md`. This is a narrow addition to the documented
+P0-E/P0-F behavior. Existing user text is preserved, and adoption dry runs
+validate the documents and markers without writing them. The discovery block
+records the registered ID and directs Codex to read the installed project-local
+copies of the [Queue guide](QUEUE_GUIDE.md) and [Issue syntax](QUEUE_ISSUE_FORMAT.md)
+when explicitly asked to use Queue. This works through the existing root
+`AGENTS.md` entry point, including when a project has a custom context list.
+The files are ordinary Markdown readable inside the project. The registry
+context allowlist continues to govern `project read` and MCP context reads.
+
+To install the same documentation for an already registered project, run:
+
+```sh
+gpt2codex workspace sync-queue --id PROJECT_ID
+```
+
+Use the local registry ID. The command accepts the usual optional `--config`
+and reports `updated` or `unchanged`. It validates the selected registration
+and changes only the discovery block and missing Queue documents in that
+checkout. `workspace ensure` and `workspace sync-policy` follow their usual
+paths. Neither reads nor writes Queue configuration through this feature.
+
+Bootstrap, adopt and sync preserve a valid managed block and byte-identical
+documents. They refuse a modified, duplicate, incomplete or foreign-ID block
+or a conflicting document and identify the affected file for manual review.
+If a later build ships different document bytes, review and reconcile existing
+copies before rerunning sync. An I/O error stops the operation and may leave an
+incomplete addition requiring local review.
+
+Workspace registration and this documentation do not enroll a project in
+Queue. Availability depends on the existing local Queue project, author,
+approval and backend configuration. These commands do not change that policy
+or dispatch an Issue. CLI, GUI/Console and session work remain available
+independently of Queue.

@@ -37,6 +37,13 @@ const POLICY_APPROVAL_V2: &str = include_str!("../.ai/templates/POLICY_APPROVAL_
 const POLICY_V3_START: &str = "<!-- gpt2codex-workspace-policy-v3 -->";
 const POLICY_V3_END: &str = "<!-- /gpt2codex-workspace-policy-v3 -->";
 const WORKSPACE_POLICY_V3: &str = include_str!("../.ai/templates/WORKSPACE_POLICY_V3.md");
+const QUEUE_DOCS: [(&str, &str); 2] = [
+    ("QUEUE_GUIDE.md", include_str!("../.ai/QUEUE_GUIDE.md")),
+    ("QUEUE_ISSUE_FORMAT.md", include_str!("../.ai/QUEUE_ISSUE_FORMAT.md")),
+];
+const QUEUE_MARKER: &str = "gpt2codex-queue-discovery";
+const QUEUE_START: &str = "<!-- gpt2codex-queue-discovery-v1 -->";
+const QUEUE_END: &str = "<!-- /gpt2codex-queue-discovery-v1 -->";
 
 
 #[derive(Debug)]
@@ -685,6 +692,124 @@ fn install_shared(root: &Path, rules: &Path, id: &str) -> Result<()> {
     Ok(())
 }
 
+fn queue_block(id: &str) -> String {
+    format!(
+        "{QUEUE_START}\n\n## Optional GitHub Queue\n\n\
+         Local Project ID: `{id}`. Availability depends on local Queue configuration.\n\
+         Creating an Issue does not authorize execution. Project memory is not shared.\n\
+         For an explicit Queue request, read [the Queue guide](.ai/QUEUE_GUIDE.md)\n\
+         and follow [the Issue format](.ai/QUEUE_ISSUE_FORMAT.md).\n\n{QUEUE_END}"
+    )
+}
+
+struct QueueDocsPlan {
+    agents: Option<String>,
+    append_block: bool,
+    missing_docs: Vec<(&'static str, &'static str)>,
+}
+
+fn plan_queue_docs(root: &Path, block: &str) -> Result<QueueDocsPlan> {
+    let agents_path = root.join("AGENTS.md");
+    let agents = if safe_regular(&agents_path)? {
+        Some(read_bounded(&agents_path).map_err(|e| error(format!("AGENTS.md: {e}")))?)
+    } else {
+        None
+    };
+    let contents = agents.as_deref().unwrap_or("");
+    let append_block = match contents.matches(QUEUE_MARKER).count() {
+        0 => true,
+        2 if contents.lines().any(|line| line == QUEUE_START)
+            && contents.lines().any(|line| line == QUEUE_END) => {
+            let start = contents.find(QUEUE_START).unwrap();
+            let end = contents.find(QUEUE_END).unwrap() + QUEUE_END.len();
+            if contents.get(start..end) != Some(block) {
+                return Err(error("AGENTS.md: Queue discovery block has modified text or a different project ID"));
+            }
+            false
+        }
+        _ => return Err(error("AGENTS.md: incomplete, duplicate, or unrecognized Queue discovery markers")),
+    };
+    if append_block && contents.len() + block.len() + 3 > FILE_LIMIT as usize {
+        return Err(error("AGENTS.md: Queue discovery block would exceed the file size limit"));
+    }
+
+    let ai = root.join(".ai");
+    check_directory(&ai, false)?;
+    let mut missing_docs = Vec::new();
+    for (name, expected) in QUEUE_DOCS {
+        let path = ai.join(name);
+        if !safe_regular(&path)? {
+            missing_docs.push((name, expected));
+        } else {
+            let actual = read_bounded(&path).map_err(|e| error(format!(".ai/{name}: {e}")))?;
+            if actual != expected {
+                return Err(error(format!(".ai/{name}: existing file differs from the bundled Queue document")));
+            }
+        }
+    }
+    Ok(QueueDocsPlan { agents, append_block, missing_docs })
+}
+
+fn append_queue_block(path: &Path, original: &str, block: &str) -> Result<()> {
+    let mut file = OpenOptions::new().read(true).append(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
+        .open(path).map_err(|e| io_error("cannot open AGENTS.md", e))?;
+    let meta = file.metadata().map_err(|e| io_error("cannot stat AGENTS.md", e))?;
+    let current = fs::symlink_metadata(path).map_err(|e| io_error("cannot stat AGENTS.md", e))?;
+    if !meta.is_file() || meta.uid() != euid() || meta.nlink() != 1
+        || meta.ino() != current.ino() || meta.dev() != current.dev()
+    {
+        return Err(error("AGENTS.md: file changed during Queue sync or has multiple hard links"));
+    }
+    let mut observed = Vec::new();
+    (&mut file).take(FILE_LIMIT + 1).read_to_end(&mut observed)
+        .map_err(|e| io_error("cannot re-read AGENTS.md", e))?;
+    if observed != original.as_bytes() {
+        return Err(error("AGENTS.md: contents changed during Queue sync"));
+    }
+    let separator = if original.ends_with('\n') { "\n" } else { "\n\n" };
+    let addition = format!("{separator}{block}\n");
+    file.write_all(addition.as_bytes()).map_err(|e| io_error("cannot append Queue block to AGENTS.md", e))?;
+    file.sync_all().map_err(|e| io_error("cannot sync AGENTS.md", e))
+}
+
+fn install_queue_docs(root: &Path, id: &str) -> Result<bool> {
+    // Serialize bootstrap, adopt and explicit sync for the same project.
+    let directory = OpenOptions::new().read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(root).map_err(|e| io_error("cannot open project directory for Queue sync", e))?;
+    if unsafe { libc::flock(directory.as_raw_fd(), libc::LOCK_EX) } != 0 {
+        return Err(io_error("cannot lock project directory for Queue sync", std::io::Error::last_os_error()));
+    }
+    let block = queue_block(id);
+    let plan = plan_queue_docs(root, &block)?;
+    // Install both readable documents before adding their discovery links.
+    let ai = root.join(".ai");
+    if !plan.missing_docs.is_empty() {
+        if !check_directory(&ai, false)? { create_private_dir(&ai)?; }
+        for (name, expected) in &plan.missing_docs {
+            ensure_new_file(&ai.join(name), expected, false)
+                .map_err(|e| error(format!(".ai/{name}: {e}")))?;
+        }
+    }
+    if plan.append_block {
+        let path = root.join("AGENTS.md");
+        match plan.agents {
+            Some(original) => append_queue_block(&path, &original, &block)?,
+            None => ensure_new_file(&path, &format!("{block}\n"), false)?,
+        }
+    }
+    Ok(plan.append_block || !plan.missing_docs.is_empty())
+}
+
+/// Update documentation for an already registered project without provisioning
+/// workspace storage or consulting Queue admission and approval settings.
+pub fn sync_queue(config_path: &Path, id: &str) -> Result<bool> {
+    let registry = ProjectRegistry::load_for(config_path, id).map_err(|e| error(e.to_string()))?;
+    let project = registry.project(id).map_err(|e| error(e.to_string()))?;
+    install_queue_docs(&project.root, &project.id)
+}
+
 fn preflight_ensure(root: &Path, rules: &Path, id: &str, temp_base: &Path, git_name: Option<&str>, git_email: Option<&str>, standard: bool) -> Result<()> {
     check_tmp_base(temp_base)?;
     // Detect all common conflicts before changing any file.
@@ -733,6 +858,7 @@ fn bootstrap_with_tmp(req: &BootstrapRequest, temp_base: &Path) -> Result<()> {
     let global = config_text(req, &dir)?;
     let project = project_text(req)?;
     preflight_shared(&root, &dir.join(".ai"))?;
+    plan_queue_docs(&root, &queue_block(&req.id))?;
     for kind in LINK_KINDS { preflight_link(&root, &req.id, temp_base, kind)?; }
     missing_excludes(&root)?;
     preflight_git(&root, &req.git_name, &req.git_email)?;
@@ -751,10 +877,12 @@ fn bootstrap_with_tmp(req: &BootstrapRequest, temp_base: &Path) -> Result<()> {
     let registry = ProjectRegistry::load(&req.config_path).map_err(|e| error(e.to_string()))?;
     let registered = registry.project(&req.id).map_err(|e| error(e.to_string()))?;
     if registered.root != root || registered.project_type != ProjectType::Standard { return Err(error("registered project does not match requested checkout")); }
-    do_ensure(&root, &registry.rules_dir, &req.id, temp_base, Some(&req.git_name), Some(&req.git_email), true)
+    do_ensure(&root, &registry.rules_dir, &req.id, temp_base, Some(&req.git_name), Some(&req.git_email), true)?;
+    install_queue_docs(&root, &req.id)?;
+    Ok(())
 }
 
-/// Adopt an existing checkout without changing its Git author, tracked files or existing AI docs.
+/// Adopt an existing checkout, preserving its Git author and user-authored context.
 /// This is a local CLI-only write capability and must never be callable via read-only MCP.
 #[derive(Debug)]
 pub struct AdoptReport {
@@ -793,6 +921,7 @@ fn adopt_with_tmp(req: &AdoptRequest, temp_base: &Path, dry_run: bool) -> Result
         || safe_regular(&root.join(".ai/PROJECT_CONTEXT.md"))?;
     let rules = project_dir.join(".ai");
     preflight_ensure(&root, &rules, &req.id, temp_base, None, None, req.project_type == ProjectType::Standard)?;
+    plan_queue_docs(&root, &queue_block(&req.id))?;
     if !already_registered {
         let configured = quote(&req.id)?;
         let directory = quote(&req.directory)?;
@@ -803,11 +932,13 @@ fn adopt_with_tmp(req: &AdoptRequest, temp_base: &Path, dry_run: bool) -> Result
         toml::from_str::<toml::Value>(&contents).map_err(|_| error("invalid generated TOML"))?;
         if !dry_run {
             do_ensure(&root, &rules, &req.id, temp_base, None, None, req.project_type == ProjectType::Standard)?;
+            install_queue_docs(&root, &req.id)?;
             create_config_dirs(&cfg_dir, &projects)?;
             ensure_new_file(&config_file, &contents, true)?;
         }
     } else if !dry_run {
         do_ensure(&root, &rules, &req.id, temp_base, None, None, req.project_type == ProjectType::Standard)?;
+        install_queue_docs(&root, &req.id)?;
     }
     if !dry_run {
         let updated = ProjectRegistry::load_for(&req.config_path, &req.id).map_err(|e| error(e.to_string()))?;
@@ -1118,7 +1249,8 @@ mod tests {
         assert!(!root.join(".git").exists());
         assert_eq!(fs::read_to_string(root.join(".bash_history")).unwrap(), "keep history");
         assert_eq!(fs::read_to_string(root.join("PROJECT_CONTEXT.md")).unwrap(), "keep context");
-        assert_eq!(fs::read_to_string(root.join("AGENTS.md")).unwrap(), "keep agents");
+        assert_eq!(fs::read_to_string(root.join("AGENTS.md")).unwrap(),
+                   format!("keep agents\n\n{}\n", queue_block(&req.id)));
         let mut duplicate = adopt_request(&f, "other", "plain");
         duplicate.project_type = ProjectType::NonGit;
         assert!(adopt_with_tmp(&duplicate, &f.tmp, false).is_err());
@@ -1179,6 +1311,10 @@ mod tests {
         assert!(f.request.project_dir.join(".ai/CODEX_GLOBAL.md").is_file());
         assert!(repo.join(".ai/.project_codex.md").is_file());
         assert!(repo.join("AGENTS.md").is_file());
+        assert!(read_bounded(&repo.join("AGENTS.md")).unwrap().ends_with(&format!("{}\n", queue_block("gpt2codex"))));
+        for (name, expected) in QUEUE_DOCS {
+            assert_eq!(read_bounded(&repo.join(".ai").join(name)).unwrap(), expected);
+        }
         assert!(missing_excludes(&repo).unwrap().is_empty());
         let registry = ProjectRegistry::load(&f.request.config_path).unwrap();
         assert!(registry.project("gpt2codex").is_ok());
@@ -1194,7 +1330,9 @@ mod tests {
         fs::create_dir(f.repo().join(".ai")).unwrap();
         fs::write(&context, "my own project context").unwrap();
         bootstrap_with_tmp(&f.request, &f.tmp).unwrap();
+        let agents = fs::read(f.repo().join("AGENTS.md")).unwrap();
         bootstrap_with_tmp(&f.request, &f.tmp).unwrap();
+        assert_eq!(fs::read(f.repo().join("AGENTS.md")).unwrap(), agents);
         assert_eq!(fs::read_to_string(&context).unwrap(), "my own project context");
         fs::remove_dir_all(f.tmp.join("gpt2codex")).unwrap();
         assert!(!health_with_tmp(&f.request.config_path, "gpt2codex", &f.tmp).unwrap().ready());
@@ -1362,7 +1500,8 @@ mod tests {
         assert!(!f.tmp.join("k2-smb").exists());
         let created = adopt_with_tmp(&request, &f.tmp, false).unwrap();
         assert!(!created.already_registered);
-        assert_eq!(read_bounded(&repo.join("AGENTS.md")).unwrap(), before);
+        let installed = format!("{before}\n{}\n", queue_block("k2-smb"));
+        assert_eq!(read_bounded(&repo.join("AGENTS.md")).unwrap(), installed);
         assert_eq!(read_bounded(&repo.join("PROJECT_CONTEXT.md")).unwrap(), "original legacy context\n");
         assert!(!repo.join(".ai/PROJECT_CONTEXT.md").exists());
         assert_eq!(read_bounded(&repo.join(".ai/NOTES.md")).unwrap(), "project-owned notes\n");
@@ -1377,6 +1516,79 @@ mod tests {
         assert!(health_with_tmp(&f.request.config_path, "k2-smb", &f.tmp).unwrap().ready());
         ensure_with_tmp(&f.request.config_path, "k2-smb", &f.tmp).unwrap();
         assert!(adopt_with_tmp(&request, &f.tmp, false).unwrap().already_registered);
+        assert_eq!(read_bounded(&repo.join("AGENTS.md")).unwrap(), installed);
+    }
+
+    #[test]
+    fn queue_sync_is_explicit_local_documentation() {
+        let f = Fixture::new();
+        bootstrap_with_tmp(&f.request, &f.tmp).unwrap();
+        let repo = f.repo();
+        let agents = repo.join("AGENTS.md");
+        let original = "# Existing project instructions\r\n\r\nKeep this.";
+        fs::write(&agents, original).unwrap();
+        for (name, _) in QUEUE_DOCS { fs::remove_file(repo.join(".ai").join(name)).unwrap(); }
+
+        let config = &f.request.config_path;
+        let local_queue = f.base.join("queue.json");
+        fs::write(&local_queue, r#"{"project_roots":{},"allowed_authors":[],"backend":"exec","preapproval":{}}"#).unwrap();
+        let paths = [
+            config.clone(),
+            config.parent().unwrap().join("projects/gpt2codex.toml"),
+            local_queue,
+            repo.join(".git/config"),
+            repo.join(".ai/.project_codex.md"),
+        ];
+        let snapshots = paths.each_ref().map(|path| fs::read(path).unwrap());
+        let unregistered = sibling(&f, "unregistered");
+        assert!(sync_queue(config, "unregistered").unwrap_err().to_string().contains("unknown project id"));
+        assert!(!unregistered.join("AGENTS.md").exists());
+        assert!(!unregistered.join(".ai").exists());
+
+        // Existing local workspace maintenance does not opt a project in.
+        ensure_with_tmp(config, "gpt2codex", &f.tmp).unwrap();
+        assert_eq!(fs::read_to_string(&agents).unwrap(), original);
+        assert!(!repo.join(".ai/QUEUE_GUIDE.md").exists());
+
+        assert!(sync_queue(config, "gpt2codex").unwrap());
+        let installed = fs::read_to_string(&agents).unwrap();
+        assert_eq!(installed, format!("{original}\n\n{}\n", queue_block("gpt2codex")));
+        assert!(installed.contains("Availability depends on local Queue configuration."));
+        assert!(!sync_queue(config, "gpt2codex").unwrap());
+        assert_eq!(fs::read_to_string(&agents).unwrap(), installed);
+        assert_eq!(paths.each_ref().map(|path| fs::read(path).unwrap()), snapshots);
+    }
+
+    #[test]
+    fn queue_sync_refuses_marker_and_file_collisions() {
+        let f = Fixture::new();
+        bootstrap_with_tmp(&f.request, &f.tmp).unwrap();
+        let repo = f.repo();
+        let agents = repo.join("AGENTS.md");
+        let guide = repo.join(".ai/QUEUE_GUIDE.md");
+        let id = &f.request.id;
+        let valid = queue_block(id);
+        fs::remove_file(&guide).unwrap();
+        for malformed in [
+            QUEUE_START.to_owned(),
+            format!("{QUEUE_END}\n{QUEUE_START}"),
+            valid.replace("Optional", "Mandatory"),
+            valid.replace("discovery-v1", "discovery-v2"),
+            format!("{valid}\n{valid}"),
+            queue_block("other"),
+        ] {
+            fs::write(&agents, &malformed).unwrap();
+            let err = sync_queue(&f.request.config_path, id).unwrap_err();
+            assert!(err.to_string().contains("AGENTS.md:"));
+            assert_eq!(fs::read_to_string(&agents).unwrap(), malformed);
+            assert!(!guide.exists());
+        }
+        fs::write(&agents, "keep my instructions").unwrap();
+        fs::write(&guide, "local custom document").unwrap();
+        let err = sync_queue(&f.request.config_path, id).unwrap_err();
+        assert!(err.to_string().contains(".ai/QUEUE_GUIDE.md: existing file differs"));
+        assert_eq!(fs::read_to_string(&guide).unwrap(), "local custom document");
+        assert_eq!(fs::read_to_string(&agents).unwrap(), "keep my instructions");
     }
 
     #[test]

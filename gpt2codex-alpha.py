@@ -20,7 +20,7 @@ AI_DOCS = {'README.md','PROJECT_CONTEXT.md','SECURITY.md','WORKFLOW.md','ARCHITE
            'P0_CODEX_CLIENT.md','P0_PROJECT_REGISTRY.md','P0_WORKSPACE_MANAGER.md','P0_EXISTING_PROJECTS.md',
            'P0_K2_RULES_MIGRATION.md','P0H_MCP_READONLY.md','P0I_SCREEN_QT6_DESIGN.md','P0J_READONLY_APP_SERVER.md',
            'TMUX_COMPARISON.md','TMUX_LIFECYCLE.md','ALPHA_PACKAGING.md','ALPHA_COMMIT_FILES.md',
-           'QUEUE_ISSUE_FORMAT.md','QUEUE_PROJECT_DISPATCH.md'}
+           'QUEUE_GUIDE.md','QUEUE_ISSUE_FORMAT.md','QUEUE_PROJECT_DISPATCH.md'}
 HELPERS = [
     'gpt2codex-alpha.py',
     'gpt2codex-alpha-infra.py',
@@ -37,6 +37,10 @@ HELPERS = [
     'gpt2codex_queue_recovery.py',
     'gpt2codex_queue_runtime.py',
     'gpt2codex_queue_documents.py',
+    'gpt2codex_queue_app_server.py',
+    'gpt2codex-app-server-host-test.py',
+    'gpt2codex-app-server-worker-crash-host-test.py',
+    'gpt2codex-queue-recovery-summary.py',
 ]
 
 

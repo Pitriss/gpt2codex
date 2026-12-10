@@ -50,6 +50,8 @@ class AlphaTests(unittest.TestCase):
         self.assertIn('tests/integration/gpt2codex-project-types-test.py', paths)
         self.assertTrue({
             'gpt2codex-github-queue-README.md', '.ai/QUEUE_ISSUE_FORMAT.md',
+            '.ai/QUEUE_GUIDE.md', 'gpt2codex-app-server-worker-crash-host-test.py',
+            'gpt2codex-queue-recovery-summary.py',
             '.ai/templates/WORKSPACE_POLICY_V3.md', 'gpt2codex_queue_patches.py',
             'gpt2codex_queue_rules.py', 'tests/unit/gpt2codex-queue-rules-test.py',
             'tests/integration/gpt2codex-sandbox-profile-test.py',

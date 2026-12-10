@@ -79,7 +79,8 @@ class CanaryTests(unittest.TestCase):
                      'digest': 'a' * 64, 'mode': 'read-only', 'task': 'Summarize project'}
         self.store.data['jobs']['27'] = {'status': 'running', 'number': 27,
                                          'id': 1010, 'project': 'gpt2codex',
-                                         'digest': 'a' * 64, 'backend': 'project-screen'}
+                                         'digest': 'a' * 64, 'mode': self.item['mode'],
+                                         'backend': 'project-screen'}
 
     def test_unenabled_backend_rejected_and_status_exact(self):
         q = queue_module()

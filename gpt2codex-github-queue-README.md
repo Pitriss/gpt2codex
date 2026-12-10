@@ -109,7 +109,7 @@ Manual approvals, the existing sandbox modes and other configuration stay intact
 Only the trusted worker envelope (not words in the issue body) indicates that
 the explicitly stated scope has already received local approval.
 
-### Native sandbox profile (Codex 0.172.0)
+### Native sandbox profile
 
 Each preapproved project may additionally specify a private `sandbox` object:
 
@@ -419,6 +419,53 @@ Použije uloženou opravu a ověří její doručení bez dalšího POST při ne
 výsledku. Chybějící nebo neověřitelný původní JSON odmítne první opravu
 s pevným důvodem. Oprava nepotřebuje přepnutí runtime, spuštění Codexu ani
 publikaci artefaktů.
+
+### Recovery shrnutí pro UNKNOWN App Server claim
+
+Z ověřeného checkoutu na původním hostu lze zobrazit úplný náhled komentáře
+`G2C-RECOVERY/1`. Zadejte číslo původního Issue, plný schválený digest
+a číselné ID původního Queue repozitáře. Příkaz ověří místní claim
+a aktuální Issue přes GitHub.
+
+```sh
+python3 -E -s -B ./gpt2codex-queue-recovery-summary.py N REPORT.json --expect-digest SHA --expect-repository-id REPOSITORY_ID
+```
+
+`REPORT.json` je vlastněný soukromý soubor (například s módem `0600`)
+s ručně ověřenou prací a výsledky. Použijte prostý text bez cest v jednorádkových
+položkách, nejvýše osm položek v každém seznamu a nanejvýš 220 znaků
+na položku. Povolené stavy testů jsou `PASS`, `FAIL`, `BLOCKED` a
+`NOT RUN`.
+
+```json
+{
+  "summary": ["Obnovena dokumentace pro místní schválení úlohy."],
+  "tests": [{"name": "Offline regrese Queue", "status": "PASS"}]
+}
+```
+
+K publikaci přidejte `--apply`. Příkaz znovu zobrazí celé tělo a v
+interaktivním terminálu vyžádá `PUBLIKUJI N SHA256_KOMENTÁŘE`. Po odeslání
+lze příkaz zopakovat bez souboru a použít přesné tělo z trvalého outboxu.
+Pokud GitHub mohl POST přijmout, příkaz hledá přesnou shodu těla i autora
+ve všech komentářích. Bez prokazatelné shody vrátí `needs-review` a
+nevytvoří druhý komentář. Publikace shrnutí ponechá původní claim
+`UNKNOWN`, jeho projektovou rezervaci i otevřené Issue.
+
+Projektovou rezervaci lze samostatně vypořádat z původního hostitelského
+terminálu. Náhled ověří zánik procesů původního endpointu a serveru
+ve stejném bootu a namespace a absenci původního socketu.
+
+```sh
+python3 -E -s -B ./gpt2codex-queue-recovery-summary.py --settle-reservation N --expect-digest SHA
+```
+
+K vypořádání přidejte `--apply` a potvrďte `VYPOŘÁDAT N SHA256_SNAPSHOTU`.
+Příkaz znovu provede kontroly pod Queue zámky a uloží původní výsledek
+`UNKNOWN` v auditním záznamu. Stav fronty `discarded` vyřadí task
+z plánování a uvolní rezervaci. Původní turn a jeho identita zůstanou
+v historii a recovery shrnutí lze publikovat nebo dohledat i po vypořádání.
+Tento krok je lokální a ponechá Issue otevřené.
 
 Ruční `publish-summary N FILE.md` zůstává samostatnou cestou pro **delší,
 vědomě zkontrolovaný** text s přesným interaktivním `PUBLIKUJI N`; automatický
@@ -786,7 +833,7 @@ ponech jej mimo index. Editor neupravuje ignorování souborů ani důvěru proj
 Pravidla jsou společná pro Queue i ruční relace, které načítají danou
 důvěryhodnou projektovou vrstvu. Projeví se při novém spuštění nebo obnovení
 s načtenou vrstvou. Nastavení souborového a síťového sandboxu je nezávislé.
-Codex 0.172.0 vrací přes místní `config/read` aktivní i vypnuté vrstvy.
+Queue z místní odpovědi `config/read` načítá aktivní i vypnuté vrstvy.
 Ověření funguje i pro projekt bez Gitu, pokud Codex aktivuje jeho projektovou
 vrstvu. Vypnutá nebo chybějící vrstva blokuje nové uložení a spuštění Queue
 se spravovaným pravidlem. Spravované pravidlo lze odebrat i při vypnuté vrstvě.
@@ -932,6 +979,14 @@ config a službu. Při hlášení neověřeného rollbacku zkontroluj žurnál
 uživatelské jednotky. Pokud přestavíš aktivní runtime na stejných cestách,
 Worker vyžaduje restart a stará schválení vyžadují nové místní schválení.
 
+U otevřené, blokované úlohy `approved-app-server` v režimu
+`workspace-write`, kterou Worker ještě nepřevzal, nabízí karta Queue akci
+**Znovu schválit pro aktuální runtime**. Po kontrole celého zadání zaškrtni
+potvrzení a stiskni **OK**. Příkaz `gui-reapprove-app-server` ověří identitu
+Issue, celý SHA-256 a shodu běžící a vybrané generace DEV. Pokud souhlasí
+i vazba úložiště, aktualizuje generaci schválení a odstraní blokaci.
+Úloha čeká na běžné převzetí Workerem.
+
 ### Aktivace PROD a návrat na DEV
 
 Po vydání ověř nečinnost Workeru přes `list-active` a `worker-ready`.
@@ -1007,3 +1062,147 @@ Po novém pollu ověř dokument a proveď obvyklé místní schválení jedné �
 pouze pro čtení. Zadání ať porovná SHA instalovaného souboru a vrátí prázdné
 pole `artifacts`. Ověř finální stav a shodu lokálního dokumentu. Smoke
 vyžaduje výslovný krok operátora, protože publikuje do skutečného Issue.
+
+## Backend app-server v DEV
+
+Backend se volí hodnotou `app-server` v existujícím nastavení
+`execution_backend`. Queue používá `project_parallel_capacity` bez přepínače
+pro paralelní canary. Provádí samostatný thread pro každou schválenou úlohu.
+Čekající úloha drží projekt a uvolní slot. Stav `waiting_limit` vychází pouze
+ze strukturované chyby vyčerpání kvóty. Dočasný rate limit má vlastní stav
+`waiting_rate`. Přerušená úloha i dříve uložený stav `waiting_report`
+zůstanou otevřené. Akce Pokračovat nebo vstup v Console vytvoří nový turn ve
+stejném threadu se stejným schématem. Zahodit je výslovné ukončení. Ruční
+pokračování po uzavření úlohy má vlastní turn a nemění uložený report.
+
+Nativní Console používá stejný helper pro Konsole KPart a QTermWidget.
+Odpojení klienta nezavírá upstream proces. Queue váže software, projekt,
+vlákno, úlohu a generaci procesů k místnímu socketu. Filtr dovolí jen
+vyjmenované metody a odmítá změny politiky, cizí thread a odpovědi na serverové
+žádosti. Čtení konfigurace vychází ze skutečné odpovědi app-serveru pro
+registrovaný projekt. TUI dostane bezpečná pole efektivní konfigurace, vrstvy
+a příslušné údaje o důvěře. Pokud Codex vyžaduje místní rozhodnutí o důvěře,
+proveď je v lokálním Codexu mimo Queue Console. Zápisy konfigurace přes
+Queue filtr jsou odmítnuté a oprávnění k úloze se ověřují samostatně.
+Privilegované RPC jsou v interním stdio. Filtr chrání proti nechtěným zásahům
+a OS izolaci procesů se stejným UID řeší hostitel. Platí důvěra ve zvolenou
+binárku a místní konfiguraci Codexu včetně nativních pravidel a nástrojů.
+
+Soubor `app-rpc-*.jsonl` v logu Workeru obsahuje nejvýše 1024 záznamů na
+app-server. Uvádí směr, známou metodu, výsledek, případný číselný kód chyby
+a PID místního klienta. Při novém připojení dostane TUI po odpovědi na
+`thread/resume` i skutečnou událost `turn/started`, pokud ji Worker pozoroval
+a turn stále běží.
+
+Worker spouští samostatný endpoint. Endpoint vlastní upstream proces
+`codex app-server --listen stdio://` a ověřuje `initialize` a `account/read`. Zapíná schopnost
+`experimentalApi` pro používaná experimentální pole. Další funkce ověřuje
+při použití přes konkrétní požadavky a jejich odpovědi. Queue potřebuje
+`thread/start`, `turn/start` a události `turn/started`, `item/completed`
+a `turn/completed`. `thread/read` slouží ke čtení historie a dohledání
+výsledku. Připojení nativního TUI používá `thread/resume`, steering
+`turn/steer` a přerušení `turn/interrupt`. TUI se od odběru odpojuje
+lokálním `thread/unsubscribe` nebo zavřením klientského socketu. Endpoint
+dál přijímá události. Přerušení vyžaduje samostatný požadavek
+`turn/interrupt` s identitou aktivního turnu.
+
+Kompatibilitu určuje protokol. Doplňková pole v odpovědích a událostech
+mohou přibývat. Filtr dál omezuje příchozí metody a parametry a před
+odesláním úlohy vyžaduje potvrzení identity projektu, sandboxu a approval
+policy. Chyby jako `App-server turn/steer: method unavailable (-32601)`
+nebo `App-server thread/start: effective sandbox or filesystem roots differs`
+jsou dostupné v logu endpointu nebo v odpovědi na požadavek TUI. Log
+`app-rpc-*.jsonl` zachycuje metodu, směr, výsledek a dostupný číselný kód.
+
+Python potřebuje balíček `python3-websockets` se synchronním Unix rozhraním.
+Ručně schválený
+`read-only` je vázaný na projekt, bez síťového přístupu nástrojů a s
+`approvalPolicy=never`. Pro ruční `workspace-write` adaptér očekává
+potvrzení přesných dodatečných kořenů včetně spravovaných `.tmp` a `.log`
+a odmítne překryv s privátní konfigurací Queue, tokenem, autoritativním
+stavem, registrem projektů nebo Codex home. U předběžného schválení
+adaptér posílá přesný jmenný profil včetně filesystem pravidel. Vyžaduje
+potvrzení jeho identity, základního profilu, síťové politiky a kořene
+projektu. Pokud server účinnou
+politiku nepotvrdí, turn se neodešle.
+
+Endpoint vlastní jediný nativní Unix socket backendu a zámek projektu.
+Ukládá stav a steering i během výpadku Workeru. Po ukončení úlohy obsluhuje
+stávající TUI dál. Při dalším Queue claimu pro tentýž projekt uzavře klientská
+spojení neaktivní relace, ukončí její upstream a uvolní zámek. Jednotka
+Workeru vyžaduje stávající `KillMode=process`.
+
+Nový Worker ověřuje identitu procesu endpointu i Codexu, peer Unix socketu,
+původní claim, inode kořene projektu, uložený thread a turn. Obnoví pozorování
+přes existující endpoint i po změně generace DEV checkoutu. Nový turn včetně
+pokračování stále vyžaduje kontrolu aktuálního runtime a schválení.
+Endpoint hledá strukturovaný report s identitou claimu výhradně v původním
+turnu. Při chybě reportu zapisuje jen diagnostický kód bez obsahu odpovědi.
+Worker podle ověřeného terminálního checkpointu dokončí výsledek a připraví
+handoff s použitelnými položkami reportu nebo stručný fallback.
+Ztracený endpoint u známého
+aktivního turnu nebo chybějící trvale uložené ID turnu vyžadují ruční kontrolu.
+Issue zůstává otevřená a projekt rezervovaný. Worker v těchto případech
+nevytváří další app-server ani turn. Relace ze staršího Workeru vlastněná jeho
+procesem nedostane po jeho zániku nový endpoint.
+
+Izolovaný crash test spusť ručně na hostiteli z kořene projektu. Vyžaduje
+Codex CLI s kompatibilním App Serverem, stávající souborové přihlášení Codexu
+k účtu ChatGPT, projektovou `.tmp/`, Linux s podporou pidfd a Python
+s `python3-websockets` se synchronním Unix rozhraním. Helper používá vlastní
+projekt, vlastní Queue stav, izolovaný Codex home a lokální náhradu GitHubu.
+S volbou `--gui-tests` nejprve spustí dvě po sobě jdoucí testovací Qt Console.
+Ukončí první GUI přes pidfd, ověří odpojení jeho klienta a nové připojení ke
+stejnému aktivnímu turnu. Pak ukončí první Worker a ověří, že druhý Worker
+pozoruje původní turn a po jeho dokončení vznikne jediný lokální handoff.
+Výstup `--version` vypisuje pouze pro diagnostiku.
+
+```sh
+python3 -B ./gpt2codex-app-server-worker-crash-host-test.py --approve-host-e2e
+python3 -B ./gpt2codex-app-server-worker-crash-host-test.py --approve-host-e2e --gui-tests .tmp/qt-app-server/gpt2codex-gui-tests
+python3 -B ./gpt2codex-app-server-worker-crash-host-test.py --approve-host-e2e --codex /cesta/k/codex
+python3 -B ./gpt2codex-app-server-worker-crash-host-test.py --approve-host-e2e --codex /cesta/k/codex --manual
+```
+
+Výchozí je `codex` z PATH. Volbou `--codex` lze vybrat konkrétní binárku.
+Qt scénář používá QTermWidget6. Volba `--terminal-backend konsole`
+spustí stejný scénář přes Konsole KPart. Volba `--manual` vypíše
+příkaz pro nativní TUI a vyžádá potvrzení během testovacího turnu.
+Produkční nasazení vyžaduje samostatné schválení.
+
+### Ověření před aktivací
+
+Z kořene DEV lze bez serveru, GitHubu nebo modelu spustit:
+
+```sh
+env -u G2C_QUEUE_LAUNCHER TMPDIR="$PWD/.tmp" python3 -B tests/unit/gpt2codex-app-server-test.py
+```
+
+Na hostiteli mimo Queue sandbox následující příkaz výslovně povolí vlastní
+izolovaný proces Codexu a testovací turny přes stávající účet ChatGPT.
+Helper potřebuje stávající souborové přihlášení Codexu a používá
+dočasný projekt, izolovaný Codex home a řízený PTY. Spouští nativní
+`codex --remote unix://… --cd … resume THREAD` bez přepínačů oprávnění.
+Ověřuje připojení, živý turn, steering, odpojení, nové připojení, přerušení
+a pokračování podle RPC událostí. Zápisovou politiku ověřuje na dvou
+testovacích souborech. FIFO, kapacitu, kvótu a dočasný limit ověřuje
+v paměti. Handoff validuje lokálně. Přepínač `--manual` vypíše příkaz pro
+druhý terminál pro vizuální kontrolu.
+
+```sh
+python3 -B ./gpt2codex-app-server-host-test.py --approve-host-e2e
+```
+
+Výchozí hostitelský scénář je read-only. Volba `--profile workspace-write`,
+`--profile named-read-only` nebo `--profile named-workspace-write` zopakuje
+stejný scénář s odpovídající izolovanou politikou. Před povýšením je nutné
+ověřit nativní TUI v obou Qt adaptérech a obnovu vyhodnocení uložených turnů.
+
+Pro samostatnou sestavu obou Qt adaptérů a jejich testy lze použít:
+
+```sh
+cmake -S gui -B .tmp/qt-app-server -DCMAKE_BUILD_TYPE=Release -DG2C_REQUIRE_ALL_BACKENDS=ON -DBUILD_TESTING=ON && cmake --build .tmp/qt-app-server --parallel 2 && G2C_MARKER_FIXTURE_BASE=/tmp ctest --test-dir .tmp/qt-app-server -R 'gui-konsole-integration|gui-qterm-render' --output-on-failure
+```
+
+U lokální sestavy Debian balíčku s neregistrovaným Rust toolchainem přijímá
+existující příkaz build-local volbu `--allow-unmanaged-rust-toolchain`.

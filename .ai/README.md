@@ -53,6 +53,12 @@ local-only bootstrap, the `gpt2codex` identity, symlinks, persistent TOML files,
 Git exclusions and write-boundary limitations. The bridge performs bootstrap;
 Markdown only informs Codex.
 
+For explicitly delegated browser tasks, see the [optional GitHub Queue guide](QUEUE_GUIDE.md)
+and [Issue format](QUEUE_ISSUE_FORMAT.md). The root `AGENTS.md` directs
+Codex to read those files when a task involves Queue. See the [workspace
+manager](P0_WORKSPACE_MANAGER.md#optional-queue-documentation) for installation
+and explicit synchronization.
+
 ## P0-F: existing managed projects
 
 Read [`P0_EXISTING_PROJECTS.md`](P0_EXISTING_PROJECTS.md) for the approved

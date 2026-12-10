@@ -1,5 +1,7 @@
 """Offline Queue runtime and generic artifact tests. No service, network or Codex."""
 import base64
+from concurrent.futures import ThreadPoolExecutor
+import contextlib
 import hashlib
 import io
 import importlib.util
@@ -9,6 +11,7 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 from unittest import mock
 
@@ -19,6 +22,7 @@ queue = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(queue)
 runtime, documents = queue.runtime, queue.documents
 import gpt2codex_queue_project as project
+import gpt2codex_queue_screen as slots
 
 STAMP = '2026-01-02T03:04:05Z'
 ACTOR = {'login': 'Operator', 'id': 87}
@@ -113,7 +117,6 @@ class Fixture(unittest.TestCase):
                 'body': '### Projekt\ngpt2codex\n### Rezim\nread-only\n' + section + '### Zadani\nRead fixture'}
 
 
-class RuntimeTests(Fixture):
     def variant(self, mode):
         bundle = self.root / mode
         bundle.mkdir()
@@ -128,6 +131,8 @@ class RuntimeTests(Fixture):
             file.chmod(0o700)
         return {'bridge_cli': str(bridge), 'queue_dir': str(code), 'gui': str(gui)}
 
+
+class RuntimeTests(Fixture):
     def configure(self):
         self.cfg['runtime_mode'] = 'prod'
         self.cfg['runtime_paths'] = {mode: self.variant(mode) for mode in ('prod', 'dev')}
@@ -168,20 +173,26 @@ class RuntimeTests(Fixture):
         with self.assertRaisesRegex(runtime.RuntimeError, 'DEV runtime missing'):
             runtime.selection(self.cfg, 'dev')
 
-    def switched(self, revision, jobs=(), fail=False):
+    def switched(self, revision, jobs=None, fail=False, target='dev'):
         store = self.store()
         with store.lock():
-            store.save({'version': 1, 'jobs': {str(i): {'status': status} for i, status in enumerate(jobs)}})
+            store.save({'version': 1, 'jobs': jobs or {}})
         selected = runtime.selection(self.cfg)
         with mock.patch.object(queue, 'service_command', return_value=123) as systemd, \
                 mock.patch.object(queue, 'service_runtime', return_value={'launcher': True, 'runtime': selected}), \
                 mock.patch.object(queue, 'require_worker_process_stop'), \
-                mock.patch.object(queue, 'wait_runtime', side_effect=[queue.QueueError('fixture'), None] if fail else None):
+                mock.patch.object(queue, 'wait_runtime',
+                                  side_effect=[queue.QueueError('fixture'), None] if fail else None) as wait:
             if fail:
                 with self.assertRaisesRegex(queue.QueueError, 'Previous Worker restored'):
-                    queue.switch_runtime(self.config, store, 'dev', revision)
+                    queue.switch_runtime(self.config, store, target, revision)
             else:
-                queue.switch_runtime(self.config, store, 'dev', revision)
+                queue.switch_runtime(self.config, store, target, revision)
+            expected = [mock.call(store, self.config, runtime.selection(self.cfg, target))]
+            if fail:
+                expected.append(mock.call(store, self.config, selected))
+            self.assertEqual(wait.call_args_list, expected)
+        self.assertEqual(store.load()['jobs'], jobs or {})
         return [call.args[0] for call in systemd.call_args_list]
 
     def test_dev_cannot_reuse_a_prod_component(self):
@@ -193,13 +204,36 @@ class RuntimeTests(Fixture):
 
     def test_switch_changes_only_mode(self):
         revision = self.configure()
-        self.assertEqual(self.switched(revision, ['pending']), ['show', 'stop', 'start'])
+        self.assertEqual(self.switched(revision, {'1': {'status': 'pending'}}), ['show', 'stop', 'start'])
         self.assertEqual(queue.load_config(self.config), {**self.cfg, 'runtime_mode': 'dev'})
 
+    def legacy_job(self, number=14):
+        return {'number': number, 'backend': 'screen', 'status': 'done',
+                'screen_slot': f'q{number}-123456789abc', 'thread_id': '12345678-1234-1234-1234-123456789abc'}
+
+    def test_removed_legacy_slots_allow_prod_switch(self):
+        self.configure()
+        self.cfg['runtime_mode'] = 'dev'
+        revision = self.write_config()
+        store = self.store()
+        (store.log_dir / 'screens').mkdir(mode=0o700)
+        jobs = {str(n): self.legacy_job(n) for n in (8, 14, 34)}
+        removed = store.log_dir / 'screens' / jobs['14']['screen_slot']
+        removed.mkdir(mode=0o700)
+        removed.rmdir()
+        with mock.patch.object(Path, 'iterdir', return_value=[]):
+            self.assertEqual(self.switched(revision, jobs, target='prod'), ['show', 'stop', 'start'])
+        self.assertEqual(queue.load_config(self.config), {**self.cfg, 'runtime_mode': 'prod'})
+
     def test_runtime_switch_rolls_back_after_failed_start(self):
-        revision = self.configure()
+        self.configure()
+        self.cfg['runtime_mode'] = 'dev'
+        revision = self.write_config()
+        job = self.legacy_job()
         contents = self.config.read_bytes()
-        self.assertEqual(self.switched(revision, fail=True), ['show', 'stop', 'start', 'stop', 'start'])
+        with mock.patch.object(slots, 'legacy_slot_process_present', return_value=False):
+            self.assertEqual(self.switched(revision, {'14': job}, fail=True, target='prod'),
+                             ['show', 'stop', 'start', 'stop', 'start'])
         self.assertEqual(self.config.read_bytes(), contents)
 
     def test_busy_or_unresolved_or_revision_race_cannot_stop_worker(self):
@@ -210,9 +244,9 @@ class RuntimeTests(Fixture):
                 queue.switch_runtime(self.config, store, 'dev', revision)
         with self.assertRaises(queue.PermissionConflict):
             queue.switch_runtime(self.config, store, 'dev', 'stale-revision')
-        for status in ('running', 'unknown', 'preapproved', 'approved-screen'):
+        for status in ('running', 'unknown', 'stale', *queue.APPROVED_STATES):
             with self.subTest(status=status):
-                store.save({'version': 1, 'jobs': {'1': {'status': status}}})
+                store.save({'version': 1, 'jobs': {'1': {'status': status, 'started_at': 1}}})
                 with mock.patch.object(queue, 'service_command', return_value=123) as command, \
                         mock.patch.object(queue, 'service_runtime', return_value={'launcher': True}):
                     with self.assertRaisesRegex(queue.QueueError, 'unresolved claim'):
@@ -233,7 +267,30 @@ class RuntimeTests(Fixture):
         self.assertEqual(argv[-1], 'runtime-status')
         self.assertNotIn('G2C_QUEUE_LAUNCHER', env)
 
-    def test_cgroup_safety_and_unresolved_resume(self):
+    def test_checkout_control_uses_its_own_helper_with_prod_selected(self):
+        revision = self.configure()
+        command = ['runtime-switch', 'dev', '--revision', revision]
+        with mock.patch.object(sys, 'argv', [runtime.__file__, '--config', str(self.config), 'queue', *command]), \
+                mock.patch.object(os, 'execve') as execute:
+            runtime.main()
+        _, argv, env = execute.call_args.args
+        self.assertEqual(argv[4], str(ROOT / runtime.WORKER))
+        self.assertEqual(argv[-len(command):], command)
+        self.assertNotIn('G2C_QUEUE_LAUNCHER', env)
+
+    def test_changed_running_dev_requires_restart_before_switch(self):
+        self.configure()
+        self.cfg['runtime_mode'] = 'dev'
+        revision = self.write_config()
+        active = runtime.selection(self.cfg)
+        (Path(active['queue_dir']) / runtime.WORKER).write_text('# patched fixture\n')
+        with mock.patch.object(queue, 'service_command', return_value=123) as systemd, \
+                mock.patch.object(queue, 'service_runtime', return_value={'launcher': True, 'runtime': active}):
+            with self.assertRaisesRegex(queue.QueueError, 'rollback cannot be guaranteed'):
+                queue.switch_runtime(self.config, self.store(), 'prod', revision)
+        systemd.assert_called_once_with('show')
+
+    def test_cgroup_safety(self):
         revision = self.configure()
         store = self.store()
         selected = runtime.selection(self.cfg)
@@ -243,8 +300,82 @@ class RuntimeTests(Fixture):
             with self.assertRaisesRegex(queue.QueueError, 'KillMode=process'):
                 queue.switch_runtime(self.config, store, 'dev', revision)
             systemd.assert_called_once_with('show')
-        self.assertTrue(queue.legacy_resume_pending(store, {'backend': 'screen', 'status': 'done',
-                                                           'screen_slot': 'q14-123456789abc'}))
+
+    def test_removed_slot_process_evidence(self):
+        store = self.store()
+        job = self.legacy_job()
+        name = job['screen_slot'].encode()
+        proc = self.root / 'proc'
+        child = proc / '123'
+        child.mkdir(parents=True)
+        (child / 'status').write_text(f'Uid:\t{os.getuid()}\t{os.getuid()}\n')
+        with mock.patch.object(Path, 'iterdir', return_value=[child]):
+            for comm, argv, pending in (
+                    (b'screen', b'SCREEN -D -m -S g2c-manual\0', False),
+                    (b'screen', b'SCREEN -D -m -S g2c' + name + b'\0', True),
+                    (b'screen', b'SCREEN\0' + b'123.g2c' + name + b'\0', True),
+                    (b'python3', b'python3\0/dev/gpt2codex_queue_screen.py\0runner\0' + name + b'\0', True),
+                    (b'python3', b'python3\0/dev/gpt2codex_queue_screen.py\0runner\0' + name + b'0\0', False)):
+                with self.subTest(comm=comm, pending=pending):
+                    (child / 'comm').write_bytes(comm)
+                    (child / 'cmdline').write_bytes(argv)
+                    self.assertIs(queue.legacy_resume_pending(store, job), pending)
+            (child / 'cmdline').unlink()
+            self.assertTrue(queue.legacy_resume_pending(store, job))
+
+    def test_slot_absence_requires_valid_path_and_process_access(self):
+        store = self.store()
+        job = self.legacy_job()
+        root = store.log_dir / 'screens'
+        slot = root / job['screen_slot']
+        with mock.patch.object(slots, 'legacy_slot_process_present', return_value=False) as probe:
+            for number, name in ((15, slot.name), (14, 'q14-bad'), (14, ''), (True, slot.name)):
+                self.assertTrue(queue.legacy_resume_pending(store, {**job, 'number': number, 'screen_slot': name}))
+            root.symlink_to(self.root / 'missing-root')
+            self.assertTrue(queue.legacy_resume_pending(store, job))
+            root.unlink()
+            root.mkdir(mode=0o700)
+            slot.symlink_to(self.root / 'missing-slot')
+            self.assertTrue(queue.legacy_resume_pending(store, job))
+            slot.unlink()
+            slot.touch(mode=0o600)
+            self.assertTrue(queue.legacy_resume_pending(store, job))
+            probe.assert_not_called()
+        with mock.patch.object(slots, 'private', side_effect=PermissionError):
+            self.assertTrue(queue.legacy_resume_pending(store, job))
+        slot.unlink()
+        with mock.patch.object(slots, 'legacy_slot_process_present', side_effect=PermissionError):
+            self.assertTrue(queue.legacy_resume_pending(store, job))
+
+    def test_existing_slot_lifecycle(self):
+        store = self.store()
+        job = self.legacy_job()
+        root = store.log_dir / 'screens'
+        root.mkdir(mode=0o700)
+        slot = root / job['screen_slot']
+        slot.mkdir(mode=0o700)
+        with mock.patch.object(slots, 'legacy_slot_process_present') as probe:
+            self.assertTrue(queue.legacy_resume_pending(store, job))
+            probe.assert_not_called()
+        result = {'phase': 'turn_finished', 'thread_id': job['thread_id'], 'exit_code': 0,
+                  'finished_at': 1, 'turns_started': 1, 'turns_completed': 1}
+        slots.write(slot / 'result.json', result)
+        for stage, pending in (('turn_finished', True), ('tui_starting', True), ('tui_exited', False),
+                               ('tui_failed', False), ('tui_ready', True), ('unrecognized', True)):
+            with self.subTest(stage=stage):
+                slots.write(slot / 'phase.json', {**result, 'phase': stage})
+                self.assertIs(queue.legacy_resume_pending(store, job), pending)
+        slots.write(slot / 'phase.json', {**result, 'phase': 'tui_ready'})
+        slots.write(slot / 'identity.json', {'full_id': '123.g2cwrong-slot', 'pid': 123})
+        self.assertTrue(queue.legacy_resume_pending(store, job))
+        with mock.patch.object(slots, 'identity', side_effect=PermissionError):
+            self.assertTrue(queue.legacy_resume_pending(store, job))
+        with mock.patch.object(slots, 'identity', return_value={'full_id': '123.g2c' + slot.name}):
+            self.assertFalse(queue.legacy_resume_pending(store, job))
+        result['automatic_resume'] = False
+        slots.write(slot / 'result.json', result)
+        slots.write(slot / 'phase.json', result)
+        self.assertFalse(queue.legacy_resume_pending(store, job))
 
     def test_rebuilt_runtime_invalidates_approval(self):
         self.configure()
@@ -255,6 +386,152 @@ class RuntimeTests(Fixture):
         Path(cfg['_runtime']['gui']).write_text('rebuilt')
         changed = queue.bind_runtime(self.cfg, require_local=False)
         self.assertFalse(queue.same_runtime(changed, job))
+
+
+class AppServerReapprovalTests(Fixture):
+    def setUp(self):
+        super().setUp()
+        self.cfg.update(runtime_mode='dev', execution_backend='app-server',
+                        runtime_paths={'dev': self.variant('dev')})
+        self.write_config()
+        selected = runtime.selection(self.cfg)
+        helper = Path(selected['queue_dir']) / runtime.WORKER
+        self.enterContext(mock.patch.object(queue, '__file__', str(helper)))
+        self.bound = {**queue.bind_runtime(self.cfg), '_preapproval_config_path': str(self.config)}
+        self.generation = selected['generation']
+        self.store = self.store()
+        self.api = Remote({**self.issue(), 'number': 89})
+        self.api.payload['body'] = self.api.payload['body'].replace('read-only', 'workspace-write')
+        self.binding = {'root': str(self.workspace), 'directories': {'tmp': ['fixture', 1, 2]}}
+        self.enterContext(mock.patch.object(queue, 'workspace_for_approval', return_value=self.binding))
+        self.service = self.enterContext(mock.patch.object(queue, 'service_command', return_value=os.getpid()))
+        queue.record_runtime(self.store, self.bound, self.workspace)
+        self.job = {
+            **queue.compact(queue.remote_item(self.api, self.api.payload, self.bound)),
+            'status': 'approved-app-server', 'backend': 'app-server',
+            'worker_host': self.cfg['worker_hostname'], 'runtime_generation': '0' * 64,
+            'workspace_binding': self.binding,
+            'block': {'code': 'preflight_refused', 'message': 'Fixture', 'at': 42},
+        }
+        self.digest = self.job['digest']
+        self.save(self.job)
+
+    def save(self, job):
+        with self.store.lock():
+            self.store.save({'version': 1, 'jobs': {'89': job}})
+
+    def reapprove(self, *, digest=None, generation=None, confirmation='REAPPROVE 89'):
+        queue.gui_reapprove_app_server(
+            self.api, self.store, self.bound, 89, digest if digest is not None else self.digest,
+            generation if generation is not None else self.generation, confirmation)
+
+    def test_issue_89_cli_renews_only_runtime_binding_and_removes_block(self):
+        args = ['--config', str(self.config), '--repo-root', str(self.workspace),
+                'gui-reapprove-app-server', '89', '--digest', self.digest,
+                '--generation', self.generation, '--confirmation', 'REAPPROVE 89']
+        with mock.patch.object(queue, 'read_token', return_value='fixture'), \
+                mock.patch.object(queue, 'GitHub', return_value=self.api), \
+                mock.patch.object(queue, 'run_one') as launch:
+            self.assertEqual(queue.main(args), 0)
+            with self.assertRaises(queue.QueueError):
+                queue.main(args)
+            launch.assert_not_called()
+        expected = {**self.job, 'runtime_generation': self.generation}
+        del expected['block']
+        self.assertEqual(queue._approved_jobs(self.store), [(89, expected)])
+        self.assertTrue(queue.same_runtime(self.bound, expected))
+        self.assertEqual(self.service.call_args_list, [mock.call('show')])
+
+    def test_detail_only_offers_reapproval_for_eligible_open_issue(self):
+        def generation():
+            with contextlib.redirect_stdout(io.StringIO()) as output:
+                queue.gui_detail(self.api, self.store, self.bound, 89)
+            return json.loads(output.getvalue())['reapproval_generation']
+
+        self.assertEqual(generation(), self.generation)
+        self.api.payload['state'] = 'closed'
+        self.assertIsNone(generation())
+        self.api.payload['state'] = 'open'
+        self.save({**self.job, 'thread_id': 'thread-7'})
+        self.assertIsNone(generation())
+
+    def test_changed_digest_closed_issue_and_foreign_identity(self):
+        original = self.api.payload
+        for changes in ({'body': original['body'] + ' edited'}, {'state': 'closed'},
+                        {'id': original['id'] + 1}, {'number': 90},
+                        {'repository_url': queue.API + '/repos/foreign/queue'}):
+            with self.subTest(changes=changes):
+                self.api.payload = {**original, **changes}
+                with self.assertRaises(queue.QueueError):
+                    self.reapprove()
+                self.assertEqual(self.store.load()['jobs']['89'], self.job)
+        self.api.payload = original
+        for digest in (self.digest[:12], 'f' * 64):
+            with self.subTest(digest=digest), self.assertRaises(queue.QueueError):
+                self.reapprove(digest=digest)
+
+    def test_refuses_wrong_generation_and_missing_confirmation(self):
+        with self.assertRaisesRegex(queue.QueueError, 'confirmation'):
+            self.reapprove(confirmation='SCHVALUJI 89')
+        with self.assertRaisesRegex(queue.QueueError, 'Selected DEV'):
+            self.reapprove(generation='0' * 64)
+        queue.record_runtime(self.store, {**self.bound, '_runtime': {
+            **self.bound['_runtime'], 'generation': '0' * 64}}, self.workspace)
+        with self.assertRaisesRegex(queue.QueueError, 'Running Worker'):
+            self.reapprove()
+        self.assertEqual(self.store.load()['jobs']['89'], self.job)
+
+    def test_refuses_rebuilt_selection_and_changed_workspace_binding(self):
+        with mock.patch.object(queue, 'workspace_for_approval', return_value={'root': 'another root'}):
+            with self.assertRaisesRegex(queue.QueueError, 'workspace storage changed'):
+                self.reapprove()
+        Path(self.bound['_runtime']['gui']).write_text('#!/bin/sh\n# rebuilt fixture\nexit 1\n')
+        with self.assertRaisesRegex(queue.QueueError, 'Runtime build changed'):
+            self.reapprove()
+        self.assertEqual(self.store.load()['jobs']['89'], self.job)
+
+    def test_refuses_claim_evidence_and_ineligible_jobs(self):
+        for changes in ({'status': 'running'}, {'status': 'unknown'}, {'started_at': 7},
+                        {'claim': {'id': 7}}, {'thread_id': 'thread-7'},
+                        {'app_turn_state': {'active': 'turn-7'}}, {'backend': 'project-screen'},
+                        {'mode': 'read-only'}, {'block': None}):
+            with self.subTest(changes=changes):
+                job = {**self.job, **changes}
+                self.save(job)
+                with self.assertRaisesRegex(queue.QueueError, 'never-claimed'):
+                    self.reapprove()
+                self.assertEqual(self.store.load()['jobs']['89'], job)
+
+    def test_refuses_a_claim_published_during_remote_validation(self):
+        claimed = {**self.job, 'status': 'running', 'started_at': 7}
+
+        def claim(_number):
+            self.save(claimed)
+            return self.api.payload
+
+        with mock.patch.object(self.api, 'issue', side_effect=claim):
+            with self.assertRaisesRegex(queue.QueueError, 'Local approval changed'):
+                self.reapprove()
+        self.assertEqual(self.store.load()['jobs']['89'], claimed)
+
+    def test_concurrent_reapproval_has_one_winner(self):
+        ready = threading.Barrier(2)
+
+        def fetch(_number):
+            ready.wait(timeout=5)
+            return self.api.payload
+
+        def submit():
+            try:
+                self.reapprove()
+                return 'approved'
+            except queue.QueueError as exc:
+                return str(exc)
+
+        with mock.patch.object(self.api, 'issue', side_effect=fetch), ThreadPoolExecutor(2) as pool:
+            results = list(pool.map(lambda _: submit(), range(2)))
+        self.assertCountEqual(results, ['approved', 'Local approval changed; refresh Queue'])
+        self.assertNotIn('block', self.store.load()['jobs']['89'])
 
 
 class DocumentTests(Fixture):

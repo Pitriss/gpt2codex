@@ -40,12 +40,14 @@ import subprocess
 import sys
 import time
 import tempfile
+import threading
 import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
 
 sys.dont_write_bytecode = True
+import gpt2codex_queue_app_server as app_server
 import gpt2codex_queue_handoff as handoff
 import gpt2codex_queue_dispatch as dispatch
 import gpt2codex_queue_patches as patches
@@ -65,7 +67,9 @@ API = "https://api.github.com"
 TITLE_PREFIX = "[g2c] "
 # Older workers must not mistake a preapproval for an ordinary approval.
 # Retain the same dispatcher, but use a distinct durable admission state.
-APPROVED_STATES = ('approved', 'approved-screen', 'approved-project-screen', 'preapproved')
+APPROVALS = {'exec': 'approved', 'screen': 'approved-screen',
+             'project-screen': 'approved-project-screen', app_server.BACKEND: app_server.APPROVED}
+APPROVED_STATES = (*APPROVALS.values(), 'preapproved')
 FORM_RE = re.compile(
     r"\A### Projekt\s*\n\s*([^\n]+)\s*\n+"
     r"### (?:Rezim|Re\u017eim)\s*\n\s*([^\n]+)\s*\n+"
@@ -220,13 +224,13 @@ def bind_approval(cfg, job):
 
 
 
-def current_policy(cfg):
+def current_policy(cfg, *, check_runtime=True):
     path = cfg.get('_preapproval_config_path')
     current = load_config(path) if path is not None else cfg
     if ({k: v for k, v in current.items() if k not in POLICY_KEYS}
             != {k: v for k, v in cfg.items() if k not in POLICY_KEYS}):
         raise QueueError('Static queue configuration changed; reload the Worker')
-    if cfg.get('_runtime'):
+    if check_runtime and cfg.get('_runtime'):
         current = bind_runtime(current)
         if current['_runtime'] != cfg['_runtime']:
             raise QueueError('Runtime build changed; restart the selected Worker and renew approval')
@@ -489,7 +493,7 @@ def preapproval_matches(cfg, job, *, report_storage_error=False):
     if job.get('status') != 'preapproved':
         return 'preapproval' not in job
     backend = job.get('backend')
-    if backend not in ('exec', 'screen', 'project-screen'):
+    if backend not in APPROVALS:
         return False
     snapshot = preapproval_snapshot(cfg, job, backend=backend, report_storage_error=report_storage_error)
     return (same_runtime(cfg, job) and snapshot is not None and job.get('preapproval') == snapshot
@@ -499,7 +503,7 @@ def preapproval_matches(cfg, job, *, report_storage_error=False):
 
 def revoke_preapproval(job):
     job['status'] = 'pending'
-    for key in ('preapproval', 'runtime_generation', 'workspace_binding', 'backend', 'worker_host', 'block'):
+    for key in ('preapproval', 'runtime_generation', 'workspace_binding', 'backend', 'worker_host', 'block', 'queue_wait'):
         job.pop(key, None)
 
 
@@ -516,12 +520,18 @@ def parallel_enabled(cfg):
 
 def execution_backend(cfg):
     value = cfg.get("execution_backend", "project-screen")
-    if value not in ("exec", "screen", "project-screen"):
-        raise QueueError("execution_backend must be exec, screen or project-screen")
+    if value not in APPROVALS:
+        raise QueueError("execution_backend must be exec, screen, project-screen or app-server")
     return value
 
 
 def require_runnable_backend(backend, cfg=None):
+    if backend == app_server.BACKEND:
+        try:
+            app_server.transport_module()
+        except app_server.AppServerError as exc:
+            raise QueueError(str(exc)) from None
+        return
     if backend == "project-screen":
         if cfg is not None and cfg.get("project_screen_canary") is False:
             raise QueueError("project-screen explicitly disabled in private config")
@@ -544,11 +554,10 @@ def approved_backend(job):
     status = job.get("status")
     if status == 'preapproved':
         backend = job.get('backend')
-        if backend not in ('exec', 'screen', 'project-screen'):
+        if backend not in APPROVALS:
             raise QueueError('Preapproval backend missing or invalid')
         return backend
-    state_to_backend = {"approved": "exec", "approved-screen": "screen",
-                        "approved-project-screen": "project-screen"}
+    state_to_backend = {state: backend for backend, state in APPROVALS.items()}
     if status not in state_to_backend:
         raise QueueError("Job is not approved")
     backend = job.get("backend", state_to_backend[status])
@@ -558,8 +567,9 @@ def approved_backend(job):
 
 
 def is_project_approval(job):
-    return (job.get('status') == 'approved-project-screen'
-            or (job.get('status') == 'preapproved' and job.get('backend') == 'project-screen'))
+    return (job.get('status') in ('approved-project-screen', app_server.APPROVED)
+            or (job.get('status') == 'preapproved'
+                and job.get('backend') in ('project-screen', app_server.BACKEND)))
 
 
 def read_token(cfg):
@@ -837,7 +847,7 @@ def attachment_request(item):
 EVENT_NAMES = frozenset(("poll", "approved", "claimed", "screen_started",
                          "turn_started", "turn_completed", "handoff_published",
                          "failed", "worker_started", "poll_failed", "blocked", "unknown",
-                         "launch_started", "anchor_prepared", "anchor_recovered"))
+                         "launch_started", "anchor_prepared", "anchor_recovered", "app_waiting", "queued"))
 EVENT_MAX_BYTES = 1024 * 1024
 
 
@@ -854,7 +864,7 @@ def worker_event(store, event, number=None, backend=None, mode=None):
         row = {"v": 1, "ts": now, "event": event}
         if type(number) is int and number > 0:
             row["issue"] = number
-        if backend in ("exec", "screen", "project-screen"):
+        if backend in APPROVALS:
             row["backend"] = backend
         if mode in ("read-only", "workspace-write"):
             row["mode"] = mode
@@ -881,7 +891,7 @@ def worker_event(store, event, number=None, backend=None, mode=None):
                         if type(n) is int and n > 0:
                             view["active"][str(n)] = {"issue": n, "event": "unknown",
                                 **{k: job[k] for k in ("backend", "mode")
-                                   if job.get(k) in ("exec", "screen", "project-screen", "read-only", "workspace-write")}}
+                                   if job.get(k) in (*APPROVALS, "read-only", "workspace-write")}}
             view["updated_at"] = now
             if event in ("poll", "worker_started", "poll_failed"):
                 view["host"] = socket.gethostname()[:128]
@@ -892,7 +902,7 @@ def worker_event(store, event, number=None, backend=None, mode=None):
             key = str(number)
             if event in ("claimed", "screen_started", "turn_started", "unknown", "launch_started") and "issue" in row:
                 view["active"][key] = {k: v for k, v in row.items() if k in ("issue", "backend", "mode", "event")}
-            elif event in ("turn_completed", "failed"):
+            elif event in ("turn_completed", "failed", "app_waiting"):
                 view["active"].pop(key, None)
             data = (json.dumps(row, separators=(",", ":")) + "\n").encode()
             path = store.log_dir / "worker-events.jsonl"
@@ -935,24 +945,30 @@ class Store:
 
     @contextlib.contextmanager
     def lock(self):
-        flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0)
+        flags = os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK
         fd = os.open(self.lockfile, flags, 0o600)
-        try:
-            with os.fdopen(fd, "r+") as lock_file:
-                st = os.fstat(lock_file.fileno())
-                if st.st_uid != os.getuid() or st.st_mode & 0o077:
-                    raise QueueError("State lock ownership/mode invalid")
-                fcntl.flock(lock_file, fcntl.LOCK_EX)
-                yield
-        finally:
-            pass
+        with os.fdopen(fd, "r+") as lock_file:
+            st = os.fstat(lock_file.fileno())
+            if (not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid()
+                    or st.st_mode & 0o077 or st.st_nlink != 1):
+                raise QueueError("State lock ownership/type/mode invalid")
+            fcntl.flock(lock_file, fcntl.LOCK_EX)
+            yield
 
     def load(self):
-        if not self.file.exists():
+        try:
+            fd = os.open(self.file, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        except FileNotFoundError:
             return {"version": 1, "jobs": {}}
-        secure_private_file(self.file, max_size=MAX_RESPONSE)
-        with self.file.open(encoding="utf-8") as f:
-            obj = json.load(f)
+        with os.fdopen(fd, "rb") as f:
+            st = os.fstat(f.fileno())
+            if (not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid()
+                    or st.st_mode & 0o077 or st.st_nlink != 1):
+                raise QueueError("State ownership/type/mode invalid")
+            data = f.read(MAX_RESPONSE + 1)
+            if len(data) > MAX_RESPONSE:
+                raise QueueError("State unexpectedly large")
+            obj = json.loads(data)
         if obj.get("version") != 1 or not isinstance(obj.get("jobs"), dict):
             raise QueueError("State format invalid")
         return obj
@@ -1043,8 +1059,9 @@ def scan(api, store, cfg):
                 if old["status"] == "pending":
                     state["jobs"][key] = refreshed_pending(item, old)
                 elif old["status"] in APPROVED_STATES or (
-                        old['status'] == 'running' and not attachment_request(old) and not attachment_request(item)):
+                        old.get('backend') != app_server.BACKEND and old['status'] == 'running' and not attachment_request(old) and not attachment_request(item)):
                     old["status"] = "stale"
+                    old.pop('queue_wait', None)
             elif old['status'] in APPROVED_STATES:
                 old.pop('patch_block', None)
                 old.pop('document_block', None)
@@ -1069,6 +1086,29 @@ def scan(api, store, cfg):
     return added
 
 
+def scheduling_view(job):
+    status = job['status']
+    if status not in APPROVED_STATES:
+        return {'display_status': status}
+    try:
+        backend = approved_backend(job)
+    except QueueError:
+        return {'display_status': 'blocked',
+                'block': {'code': 'approval_backend', 'message': 'Stav schválení a backend nesouhlasí.'}}
+    block = job.get('block')
+    if isinstance(block, dict):
+        return {'display_status': 'blocked',
+                'block': {k: block[k] for k in ('code', 'message', 'issue', 'at') if k in block}}
+    if job.get('patch_block') or job.get('document_block'):
+        return {'display_status': 'blocked', 'block': {
+            'code': 'input_unverified', 'message': 'Schválené přílohy nebo dokumenty nelze ověřit.'}}
+    wait = job.get('queue_wait')
+    if isinstance(wait, dict):
+        return {'display_status': 'queued',
+                'queue_wait': {k: wait[k] for k in ('code', 'message', 'issue', 'at') if k in wait}}
+    return {'display_status': APPROVALS[backend] if status == 'preapproved' else status}
+
+
 def gui_list(store):
     """Complete untruncated local issue metadata; no token/network needed."""
     with store.lock():
@@ -1080,14 +1120,7 @@ def gui_list(store):
                 row['approval_origin'] = 'preapproved'
             if job.get('preapproved_requested') is True:
                 row['preapproved_requested'] = True
-            if job.get('status') == 'preapproved':
-                row['display_status'] = {'exec': 'approved', 'screen': 'approved-screen',
-                                         'project-screen': 'approved-project-screen'}.get(job.get('backend'), 'blocked')
-            block = job.get('block')
-            if job['status'] in APPROVED_STATES and isinstance(block, dict):
-                if is_project_approval(job):
-                    row['display_status'] = 'blocked'
-                row['block'] = {k: block.get(k) for k in ('code', 'message', 'at')}
+            row.update(scheduling_view(job))
             if job.get('status') in ('running', 'unknown'):
                 row['review_state'] = 'claimed_unverified'
             data.append(row)
@@ -1110,6 +1143,8 @@ def queue_console_slot(store, job, cfg):
 
 
 def console_key(job):
+    if job.get('backend') == app_server.BACKEND and job.get('app_console'):
+        return str(job.get('thread_id', '')) + ':' + str(job['app_console']['inode'][1])
     return job.get('screen_slot') or (str(job.get('started_at', '')) +
                                       (':exec' if job.get('exec_console') else ''))
 
@@ -1120,7 +1155,10 @@ def gui_activity(store, cfg):
     with store.lock():
         active = [dict(job) for job in store.load()['jobs'].values()
                   if job['status'] == 'running' or (
-                      job['status'] == 'done' and job.get('backend') == 'screen' and job.get('screen_slot'))]
+                      job['status'] == 'done' and job.get('backend') == 'screen' and job.get('screen_slot'))
+                  or (job.get('backend') == app_server.BACKEND
+                      and (job['status'] in (*app_server.WAITING, 'done', 'failed')
+                           or job['status'] == 'unknown' and job.get('app_console')))]
     rows = []
     for job in sorted(active, key=lambda j: j['number']):
         number, project = job.get('number'), job.get('project')
@@ -1144,7 +1182,35 @@ def gui_activity(store, cfg):
                 row['events'] = slots.recent_activity(slot)
             except (OSError, RuntimeError, QueueError, ValueError, KeyError, TypeError):
                 row['phase'] = 'unverified'
-        if job['status'] == 'done' and (not row['runtime_verified']
+        if row['backend'] == app_server.BACKEND:
+            snapshot = job.get('app_turn_state', {})
+            row['turns_started'] = len(snapshot.get('turns', ()))
+            row['turns_completed'] = sum(bool(turn.get('outcome')) for turn in snapshot.get('turns', ()))
+            row['events'] = [
+                f"Turn {index} · {turn['origin']} · {turn.get('outcome', 'inProgress')}"
+                for index, turn in enumerate(snapshot.get('turns', ()), 1)]
+            if snapshot.get('operator_actions'):
+                row['events'].append(f"Místní zásahy operátora: {snapshot['operator_actions']}")
+            if job['status'] == 'unknown':
+                unavailable = job.get('app_recovery_diagnostic') in (
+                    'original_app_server_process_lost', 'original_endpoint_unavailable')
+                row['phase'] = ('app_server_endpoint_unavailable' if unavailable
+                                else 'app_server_identity_unverified')
+            elif job.get('app_console'):
+                try:
+                    app_console_target(store, job, cfg)
+                except FileNotFoundError:
+                    row['phase'] = 'app_server_endpoint_unavailable'
+                except (OSError, ValueError, RuntimeError, QueueError, TypeError, KeyError):
+                    row['phase'] = 'app_server_identity_unverified'
+                else:
+                    row['runtime_verified'] = True
+                    row['phase'] = 'app_server_console'
+                    row['app_turn'] = ('active' if snapshot.get('active')
+                                       else 'terminal' if snapshot.get('outcome') else 'starting')
+            if job['status'] in ('done', 'failed') and not row['runtime_verified']:
+                continue
+        elif job['status'] == 'done' and (not row['runtime_verified']
                 or row['phase'] not in ('turn_finished', 'tui_starting')):
             continue
         rows.append(row)
@@ -1158,6 +1224,21 @@ def bind_exec_console(store, item, streams):
         job = state['jobs'][str(item['number'])]
         if job['status'] == 'running' and job['digest'] == item['digest'] and job['backend'] == 'exec':
             job['exec_console'] = identities
+            store.save(state)
+
+
+def bind_exec_process(store, item, pid):
+    try:
+        identity = app_server.endpoint_generation(pid)
+    except (OSError, RuntimeError, ValueError, IndexError):
+        return
+    with store.lock():
+        state = store.load()
+        job = state['jobs'].get(str(item['number']))
+        if (job and job['status'] == 'running' and job.get('backend') == 'exec'
+                and job['id'] == item['id'] and job['digest'] == item['digest']
+                and job.get('handoff_nonce') == item.get('_handoff_nonce')):
+            job['exec_process'] = identity
             store.save(state)
 
 
@@ -1202,13 +1283,18 @@ def gui_console(store, cfg, number, expected):
     try:
         with store.lock():
             job = store.load()['jobs'].get(str(number))
-        if not job or job['status'] not in ('running', 'done'):
+        if not job or job['status'] not in ('running', 'done', 'failed', *app_server.WAITING):
             raise QueueError('Úloha nemá dostupnou živou konzoli.')
         if expected is not None and console_key(job) != expected:
             raise QueueError('Identita konzole se změnila. Přepněte pohled pro nové ověření.')
         if job.get('backend') == 'exec':
             follow_exec_console(store, job)
             return
+        if job.get('backend') == app_server.BACKEND:
+            args = app_console_target(store, job, cfg, verify_peer=True)
+            os.execve(args[0], args, slots.clean_env())
+        if job['status'] not in ('running', 'done'):
+            raise QueueError('Úloha nemá dostupnou živou konzoli.')
         slot, spec = queue_console_slot(store, job, cfg)
         phase = slots.read(slot / 'phase.json')['phase']
         directory, args = slots.console_target(slot, spec, phase)
@@ -1235,12 +1321,15 @@ def show_jobs(store, active_only=False):
         terminal = {"done", "failed", "rejected", "discarded"}
         values = [job for job in values if job["status"] not in terminal]
     for job in sorted(values, key=lambda a: a["number"]):
-        status = ('blocked' if is_project_approval(job)
-                  and isinstance(job.get('block'), dict) else job['status'])
+        view = scheduling_view(job)
+        status = view['display_status']
         origin = ' [PREAPPROVED]' if 'preapproval' in job else ''
-        block = job.get('block')
-        reason = (' · ' + block['message'] if job['status'] in APPROVED_STATES
-                  and isinstance(block, dict) and block.get('message') else '')
+        reason = view.get('block', view.get('queue_wait', {})).get('message')
+        reason = ' · ' + reason if reason else ''
+        if status in ('queued', 'blocked') and job['status'] in APPROVED_STATES:
+            origin += ' [' + job['status'] + ']'
+        if job['status'] == 'unknown' and job.get('app_recovery_diagnostic'):
+            reason = ' · ' + job['app_recovery_diagnostic']
         print(f'#{job["number"]} {status:9} {job["project"]:14} '
               f'{job["mode"]:15} {job["digest"][:12]} {job["title"][:70]}{origin}{reason}')
     if not values:
@@ -1320,12 +1409,23 @@ def approve(api, store, cfg, number, prefix, backend=None):
             job['workspace_binding'] = binding
         job["backend"] = backend
         job["worker_host"] = cfg["worker_hostname"]
-        job["status"] = {"exec": "approved", "screen": "approved-screen",
-                         "project-screen": "approved-project-screen"}[backend]
+        job["status"] = APPROVALS[backend]
         store.save(state)
     worker_event(store, "approved", number, backend, item["mode"])
     print(f"APPROVED #{number}; will run only on configured host")
     print(f"Backend: {backend}; watch / run-approved will claim automatically")
+
+
+def blocked_unclaimed_app_server(job):
+    return (job.get('status') == app_server.APPROVED
+            and job.get('backend') == app_server.BACKEND
+            and job.get('mode') == 'workspace-write'
+            and isinstance(job.get('block'), dict) and bool(job['block'])
+            and 'preapproval' not in job
+            and all(job.get(key) is None for key in
+                    ('started_at', 'finished_at', 'thread_id', 'screen_slot',
+                     'exec_console', 'handoff_nonce', 'claim', 'claim_id', 'claimed_at'))
+            and not any(key.startswith('app_') for key in job))
 
 
 def gui_detail(api, store, cfg, number):
@@ -1355,13 +1455,21 @@ def gui_detail(api, store, cfg, number):
     if 'patch_block' in item and 'patches' in job:
         item['previous_patches'] = job['patches']
     item = {key: value for key, value in item.items() if not key.startswith('_')}
-    block = job.get('block') if isinstance(job.get('block'), dict) else None
+    selected = cfg.get('_runtime') or {}
+    reapproval_generation = (selected.get('generation')
+                             if selected.get('mode') == 'dev' and blocked_unclaimed_app_server(job)
+                             and issue.get('state') == 'open' and job['digest'] == item['digest']
+                             and str(issue.get('repository_url', '')).casefold()
+                             == f"{API}/repos/{cfg['repository']}".casefold()
+                             and job['project'] == item['project'] and job['mode'] == item['mode']
+                             else None)
     print(json.dumps({**item, 'status': job['status'],
                       'remote_state': issue.get('state'),
                       'approved_backend': job.get('backend'),
                       'default_backend': execution_backend(cfg),
                       'approval_origin': 'preapproved' if 'preapproval' in job else None,
-                      'block': {k: block.get(k) for k in ('code', 'message', 'at')} if block else None,
+                      'reapproval_generation': reapproval_generation,
+                      'block': None, **scheduling_view(job),
                       'started_at': job.get('started_at'), 'finished_at': job.get('finished_at'),
                       'thread_id': job.get('thread_id'), 'screen_slot': job.get('screen_slot'),
                       'artifact_publication': artifact_view(job),
@@ -1378,7 +1486,7 @@ def gui_approve(api, store, cfg, number, digest, confirmation):
     """
     if confirmation != f'SCHVALUJI {number}':
         raise QueueError('GUI approval confirmation mismatch')
-    backend = 'project-screen'
+    backend = app_server.BACKEND if execution_backend(cfg) == app_server.BACKEND else 'project-screen'
     require_runnable_backend(backend, cfg)
     item = validated_remote(api, store, cfg, number, ('pending',))
     if digest != item['digest']:
@@ -1402,9 +1510,61 @@ def gui_approve(api, store, cfg, number, digest, confirmation):
             job['workspace_binding'] = binding
         job['backend'] = backend
         job['worker_host'] = cfg['worker_hostname']
-        job['status'] = 'approved-project-screen'
+        job['status'] = APPROVALS[backend]
         store.save(state)
-    print(f'APPROVED #{number}; project-screen; worker will claim automatically')
+    print(f'APPROVED #{number}; {backend}; worker will claim automatically')
+
+
+def gui_reapprove_app_server(api, store, cfg, number, digest, generation, confirmation):
+    """Renew only the runtime binding of a blocked, never-claimed approval."""
+    if number <= 0 or confirmation != f'REAPPROVE {number}':
+        raise QueueError('Invalid local reapproval confirmation')
+    if not re.fullmatch(r'[0-9a-f]{64}', digest):
+        raise QueueError('Full Issue SHA-256 required for reapproval')
+    selected = cfg.get('_runtime') or {}
+    if (not re.fullmatch(r'[0-9a-f]{64}', generation)
+            or selected.get('mode') != 'dev' or selected.get('generation') != generation):
+        raise QueueError('Selected DEV runtime generation changed; refresh Queue')
+    path = Path(cfg['_preapproval_config_path'])
+    with store.lock():
+        original = store.load()['jobs'].get(str(number), {})
+        if (not blocked_unclaimed_app_server(original) or original.get('number') != number
+                or original.get('worker_host') != cfg['worker_hostname']
+                or original.get('digest') != digest):
+            raise QueueError('Exact blocked, never-claimed app-server approval required')
+
+    api.validate_repo()
+    issue = api.issue(number)
+    if (not isinstance(issue, dict) or issue.get('number') != number
+            or issue.get('id') != original['id']
+            or str(issue.get('repository_url', '')).casefold() != f"{API}/repos/{cfg['repository']}".casefold()):
+        raise QueueError('Remote Issue identity changed; no reapproval')
+    item = remote_item(api, issue, cfg)
+    if (not item or item['digest'] != digest or item['project'] != original['project']
+            or item['mode'] != original['mode']):
+        raise QueueError('Open Issue with unchanged SHA-256, project and mode required')
+    if workspace_for_approval(cfg, item) != original.get('workspace_binding'):
+        raise QueueError('Approved workspace storage changed; no reapproval')
+
+    from gpt2codex_queue_project import registry_config
+
+    with policy_lease(path):
+        pid = service_command('show')
+        with store.lock():
+            state = store.load()
+            job = state['jobs'].get(str(number))
+            if job != original:
+                raise QueueError('Local approval changed; refresh Queue')
+            current_policy(cfg)
+            active = service_runtime(store, path, pid)
+            if (not active or active.get('runtime') != selected
+                    or active.get('registry') != str(registry_config(cfg))):
+                raise QueueError('Running Worker and selected DEV runtime or registry differ')
+            bind_approval(cfg, job)
+            del job['block']
+            store.save(state)
+    worker_event(store, 'approved', number, app_server.BACKEND, item['mode'])
+    print(f'REAPPROVED #{number}; app-server; worker will claim automatically')
 
 
 def operator_action(store, number, action, digest, confirmation):
@@ -1421,6 +1581,12 @@ def operator_action(store, number, action, digest, confirmation):
     with store.lock():
         state = store.load()
         job = state['jobs'].get(str(number))
+        if (job and job.get('backend') == app_server.BACKEND and job.get('digest') == digest
+                and job['status'] in app_server.WAITING):
+            job['app_operator_request'] = action
+            store.save(state)
+            print(f'OPERATOR_ACTION={action} ISSUE={number} CLAIMED=yes')
+            return
         if (not job or not is_project_approval(job)
                 or job.get('backend', 'project-screen') != 'project-screen'
                 or job.get('digest') != digest):
@@ -1433,6 +1599,7 @@ def operator_action(store, number, action, digest, confirmation):
         else:
             job['status'] = 'discarded'
             job['discarded_at'] = int(time.time())
+            job.pop('queue_wait', None)
         store.save(state)
     print(f'OPERATOR_ACTION={action} ISSUE={number} CLAIMED=no')
 
@@ -1447,6 +1614,14 @@ def _block_descriptor(message):
         return 'project_busy', 'Projekt čeká na starší schválenou úlohu.'
     if 'explicitly disabled' in value:
         return 'backend_disabled', 'Projektový backend je místně zakázán.'
+    if 'another runtime generation' in value:
+        return 'runtime_changed', 'Schválení patří jiné generaci runtime. Je nutné nové schválení.'
+    if 'host mismatch' in value:
+        return 'approval_host', 'Schválení je vázané na jiného Workera nebo backend.'
+    if 'Issue edited after ingestion' in value:
+        return 'issue_changed', 'Požadavek se změnil po přijetí. Je nutné nové schválení.'
+    if 'Remote issue invalid, closed, or untrusted' in value:
+        return 'issue_unavailable', 'Otevřené Issue s původní identitou nelze ověřit.'
     if 'capacity' in value:
         return 'capacity', 'Kapacitu Queue právě využívají jiné převzaté úlohy.'
     if any(reason in value for reason in ('Legacy queue execution', 'Another queue execution', 'legacy exclusivity')):
@@ -1477,6 +1652,8 @@ def _block_descriptor(message):
         return 'session_unverified', 'Identitu projektového screenu nelze ověřit.'
     if 'Rust screen start refused' in value:
         return 'preflight_refused', 'Bridge odmítl spuštění projektového screenu.'
+    if 'cannot enforce the approved named filesystem profile' in value:
+        return 'sandbox_unsupported', 'App-server neumí vynutit schválený profil souborového systému.'
     if 'workspace is not ready' in value or 'Managed Queue storage' in value:
         return 'environment_missing', 'Spravované úložiště nebo projektový workspace není připravený.'
     if value.startswith('project-screen preclaim refused:'):
@@ -1486,27 +1663,66 @@ def _block_descriptor(message):
     return 'preflight_refused', 'Provedení bylo odmítnuto před převzetím úlohy.'
 
 
-def _remember_block(store, number, backend, message):
-    code, description = _block_descriptor(message)
+def _remember_scheduling(store, number, backend, field, detail, *, claims=()):
     with store.lock():
         state = store.load()
         job = state['jobs'].get(str(number))
-        if not job or job['status'] not in APPROVED_STATES or approved_backend(job) != backend:
+        if not job or job['status'] not in APPROVED_STATES:
             return
-        old = job.get('block')
-        if isinstance(old, dict) and old.get('code') == code and old.get('message') == description:
+        try:
+            current_backend = approved_backend(job)
+        except QueueError:
             return
-        job['block'] = {'code': code, 'message': description, 'at': int(time.time())}
+        if current_backend != backend:
+            return
+        if any(state['jobs'].get(str(claim['number'])) != claim for claim in claims):
+            return
+        other = 'block' if field == 'queue_wait' else 'queue_wait'
+        block = job.get('block')
+        if (field == 'queue_wait' or detail['code'] == 'claim_unverified') and isinstance(block, dict):
+            # Only supersede a previous scheduling diagnosis. A separate
+            # preflight or security refusal must remain visible until retried.
+            legacy = ('Earlier approved', 'FIFO', 'capacity', 'legacy exclusivity',
+                      'serial execution',
+                      'project_busy: unresolved project claim', 'unresolved')
+            old_descriptor = (block.get('code'), block.get('message'))
+            if (block.get('code') != 'claim_unverified'
+                    and old_descriptor not in {_block_descriptor(reason) for reason in legacy}):
+                return
+        old = job.get(field)
+        if isinstance(old, dict) and {k: v for k, v in old.items() if k != 'at'} == detail:
+            return
+        job.pop(other, None)
+        job[field] = {**detail, 'at': int(time.time())}
         store.save(state)
+    event = 'queued' if field == 'queue_wait' else 'blocked'
+    worker_event(store, event, number, backend)
+    print(f'{event.upper()} #{number}: {detail["message"]}', file=sys.stderr, flush=True)
+
+
+def _remember_block(store, number, backend, message):
+    code, description = _block_descriptor(message)
+    _remember_scheduling(store, number, backend, 'block', {'code': code, 'message': description})
+
+
+class SchedulingDelay(QueueError):
+    def __init__(self, message, code, *, claims=(), issue=None, releases=None):
+        super().__init__(message)
+        self.code = code
+        self.claims = claims
+        self.issue = issue
+        self.releases = releases
 
 
 def reject(store, number):
     with store.lock():
         state = store.load()
         job = state["jobs"].get(str(number))
-        if not job or job["status"] not in ("pending", *APPROVED_STATES, "stale"):
+        if (not job or job["status"] not in ("pending", *APPROVED_STATES, "stale")
+                or job.get('backend') == app_server.BACKEND and job.get('started_at')):
             raise QueueError("Issue cannot be rejected from its current state")
         job["status"] = "rejected"
+        job.pop('queue_wait', None)
         store.save(state)
     print(f"REJECTED #{number} (local state only)")
 
@@ -1560,6 +1776,8 @@ def _queue_file_lock(path, kind, conflict, *, blocking=False):
         try:
             fcntl.flock(f, kind if blocking else kind | fcntl.LOCK_NB)
         except BlockingIOError:
+            if isinstance(conflict, QueueError):
+                raise conflict from None
             raise QueueError(conflict) from None
         yield
 
@@ -1568,7 +1786,7 @@ def _queue_file_lock(path, kind, conflict, *, blocking=False):
 def execution_lock(store):
     # Legacy exec/screen runs and operator setup require global exclusivity.
     with _queue_file_lock(store.state_dir / 'execution.lock', fcntl.LOCK_EX,
-                          'Another queue execution is active'):
+                          SchedulingDelay('Another queue execution is active', 'execution_busy')):
         yield
 
 
@@ -1584,9 +1802,9 @@ def project_execution_lock(store, project):
     if not isinstance(project, str) or not re.fullmatch(r'[A-Za-z0-9_-]{1,64}', project):
         raise QueueError('Invalid project lock identity')
     with _queue_file_lock(store.state_dir / 'execution.lock', fcntl.LOCK_SH,
-                          'Legacy queue execution is active'):
+                          SchedulingDelay('Legacy queue execution is active', 'execution_busy')):
         with _queue_file_lock(store.state_dir / f'project-{project}.execution.lock',
-                              fcntl.LOCK_EX, f'project_busy: Queue owns {project}'):
+                              fcntl.LOCK_EX, SchedulingDelay(f'project_busy: Queue owns {project}', 'project_busy')):
             yield
 
 
@@ -1607,7 +1825,7 @@ def run_one(api, store, cfg, number, backend='exec'):
         if not job or approved_backend(job) != backend:
             raise QueueError('Approval backend mismatch')
         project = job['project']
-    if parallel_enabled(cfg) and backend == 'project-screen':
+    if shared_backend(backend, cfg):
         validate_parallel_roots(cfg)
         with project_execution_lock(store, project):
             return execute_claimed(api, store, cfg, number, backend, locked_project=project)
@@ -1620,28 +1838,672 @@ def execute_claimed(api, store, cfg, number, backend, *, locked_project=None):
         return _execute_claimed(api, store, cfg, number, backend, leases, locked_project)
 
 
+def shared_backend(backend, cfg):
+    return backend == app_server.BACKEND or (backend == 'project-screen' and parallel_enabled(cfg))
+
+
+def uses_parallel_slots(cfg, jobs=()):
+    return (parallel_enabled(cfg) or execution_backend(cfg) == app_server.BACKEND
+            or any(job.get('backend') == app_server.BACKEND for _, job in jobs))
+
+
 def unresolved_claim(job):
-    return job['status'] in ('running', 'unknown') or (
-        job['status'] == 'stale' and job.get('started_at') is not None)
+    if job['status'] in ('running', 'unknown', *app_server.WAITING) or (
+            job['status'] == 'stale' and job.get('started_at') is not None):
+        return True
+    manual = job.get('app_closed_turn')
+    if job.get('backend') == app_server.BACKEND and manual is not None:
+        try:
+            return app_server.process_matches(manual)
+        except (OSError, RuntimeError, TypeError, KeyError, ValueError):
+            return True
+    return False
 
 
-def check_claim_order(state, number, project, backend, cfg):
+def check_claim_order(state, number, project, backend, cfg, *, continuing=False):
     jobs = state['jobs'].values()
     unresolved = [job for job in jobs if unresolved_claim(job)]
-    if backend == 'project-screen':
-        if any(job.get('project') == project and job.get('status') in APPROVED_STATES
-               and job.get('number', 0) < number for job in jobs):
-            raise QueueError('Earlier approved project task must run first (FIFO)')
-        if any(job.get('project') == project for job in unresolved):
-            raise QueueError('project_busy: unresolved project claim; manual review required')
-        if parallel_enabled(cfg):
-            if any(job.get('backend') != 'project-screen' for job in unresolved):
-                raise QueueError('Unresolved legacy claim; cannot overlap')
-            if len(unresolved) >= parallel_capacity(cfg):
-                raise QueueError('Queue execution capacity occupied by existing claims')
+    same_project = [job for job in unresolved if job.get('project') == project]
+    if same_project:
+        raise SchedulingDelay('project_busy: unresolved project claim', 'project_busy', claims=same_project)
+    if not continuing:
+        first = min((job['number'] for job in jobs if job.get('project') == project
+                     and job['status'] in APPROVED_STATES and job['number'] < number), default=None)
+        if first is not None:
+            raise SchedulingDelay('Earlier approved project task must run first (FIFO)', 'project_fifo', issue=first)
+    if shared_backend(backend, cfg):
+        occupying = [job for job in unresolved if job['status'] not in app_server.WAITING]
+        legacy = [job for job in occupying if not shared_backend(job.get('backend'), cfg)]
+        if legacy:
+            raise SchedulingDelay('Unresolved legacy claim; cannot overlap', 'execution_busy', claims=legacy)
+        capacity = parallel_capacity(cfg)
+        if len(occupying) >= capacity:
+            raise SchedulingDelay('Queue execution capacity occupied by existing claims', 'capacity',
+                                  claims=occupying, releases=len(occupying) - capacity + 1)
+        return
+    active = [job for job in unresolved if job['status'] not in ('unknown', *app_server.WAITING)
+              or job.get('app_closed_turn') is not None]
+    if active:
+        raise SchedulingDelay('Unresolved running claim; review before starting another job',
+                              'execution_busy', claims=active)
+
+
+def active_claim(store, cfg, job):
+    """Verify activity for presentation only. Admission still uses the claim and locks."""
+    if job['status'] != 'running' or not job.get('started_at') or job.get('app_closed_turn'):
+        return False
+    if job.get('worker_host') != cfg['worker_hostname']:
+        return False
+    try:
+        backend = job.get('backend')
+        if backend == app_server.BACKEND:
+            snapshot = job['app_turn_state']
+            thread, turn = snapshot['thread'], snapshot['active']
+            if (not job.get('app_claim') or not thread or not turn or thread != job.get('thread_id')
+                    or snapshot['pending'] or snapshot['outcome'] is not None
+                    or snapshot['turns'][-1]['id'] != turn
+                    or snapshot['turns'][-1].get('outcome') is not None):
+                return False
+            cwd = verify_app_job(cfg, store, job, observe=True)
+            return app_server.observe_endpoint(
+                job['app_console'], store.tmp_dir.resolve(), job['app_claim'],
+                active_turn=(thread, turn, cwd)) == snapshot
+        if backend == 'exec':
+            process = job.get('exec_process')
+            return isinstance(process, dict) and 'exe' in process and app_server.process_matches(process)
+        if backend in ('screen', 'project-screen'):
+            import gpt2codex_queue_screen as slots
+
+            slot, spec = queue_console_slot(store, job, cfg)
+            phase = slots.read(slot / 'phase.json')
+            process = phase.get('process')
+            if (spec.get('issue_id') != job['id'] or spec.get('worker_host') != job['worker_host']
+                    or spec.get('mode') != job['mode'] or not job.get('thread_id')
+                    or spec.get('runtime', {}).get('selection', {}).get('generation') != job.get('runtime_generation')
+                    or phase.get('thread_id') != job['thread_id']
+                    or phase.get('phase') != 'turn_running' or phase.get('turns_started') != 1
+                    or phase.get('turns_completed') != 0 or phase.get('failed') is not False
+                    or not isinstance(process, dict) or 'exe' not in process or (slot / 'result.json').exists()
+                    or not app_server.process_matches(process)):
+                return False
+            slots.console_target(slot, spec, 'turn_running')
+            return (slots.read(slot / 'phase.json') == phase
+                    and app_server.process_matches(process))
+    except (QueueError, OSError, RuntimeError, ValueError, KeyError, TypeError, IndexError, ImportError, AttributeError,
+            subprocess.SubprocessError):
+        return False
+    return False
+
+
+def remember_delay(store, cfg, number, backend, delay, verified):
+    claims = sorted(delay.claims, key=lambda job: job['number'])
+    remaining = delay.releases if delay.releases is not None else len(claims)
+    unverified = None
+    for claim in claims:
+        predecessor = claim['number']
+        if predecessor not in verified:
+            verified[predecessor] = active_claim(store, cfg, claim)
+        if verified[predecessor]:
+            remaining -= 1
+            if remaining == 0:
+                break
+        elif unverified is None:
+            unverified = claim
+            if delay.releases is None:
+                break
+    if remaining:
+        predecessor = unverified['number']
+        message = (f'Úloha #{predecessor} čeká na zásah operátora.'
+                   if unverified['status'] in app_server.WAITING else
+                   f'Běh nebo výsledek úlohy #{predecessor} nelze ověřit. Je nutná kontrola.')
+        _remember_scheduling(store, number, backend, 'block', {
+            'code': 'claim_unverified', 'issue': predecessor, 'message': message}, claims=claims)
+        return
+    predecessor = claims[0]['number'] if claims else delay.issue
+    if delay.code == 'project_fifo':
+        message = f'Čeká na dokončení dříve schválené úlohy #{predecessor}.'
+    elif delay.code == 'capacity':
+        message = 'Čeká na volnou kapacitu Queue.'
+    elif predecessor:
+        message = f'Čeká na dokončení #{predecessor}.'
+    else:
+        message = 'Čeká na uvolnění zámku Queue.'
+    detail = {'code': delay.code, 'message': message}
+    if predecessor is not None and delay.code != 'capacity':
+        detail['issue'] = predecessor
+    _remember_scheduling(store, number, backend, 'queue_wait', detail, claims=claims)
+
+
+
+CONTINUATION_TEXT = (
+    'Continue the approved Queue task already in this thread. Keep its original scope. '
+    'Return the structured handoff required by the original task.'
+)
+
+
+def app_policy(cfg, store, item, cwd, preapproval=None):
+    from gpt2codex_queue_project import registry_config
+
+    config_path = cfg.get('_preapproval_config_path') or default_config_path()
+    codex_home = Path(os.environ.get('CODEX_HOME') or Path.home() / '.codex')
+    token_file = Path(cfg.get('token_file', config_path)).expanduser()
+    protected = (store.state_dir, config_path, token_file,
+                 registry_config(cfg), codex_home)
+    try:
+        return app_server.policy_for(item['mode'], cwd, item.get('_workspace_binding'),
+                                     preapproval['sandbox'] if preapproval else None,
+                                     digest=item['digest'], protected=protected)
+    except app_server.Refused as exc:
+        raise QueueError(str(exc)) from None
+
+
+def app_claim_binding(job):
+    fields = ('number', 'id', 'project', 'mode', 'digest', 'request_body_digest',
+              'handoff_nonce', 'worker_host', 'runtime_generation', 'artifact_root',
+              'app_sandbox', 'workspace_binding', 'preapproval', 'app_root', 'app_prompt_digest')
+    data = json.dumps({key: job.get(key) for key in fields}, sort_keys=True, ensure_ascii=True)
+    return hashlib.sha256(data.encode('ascii')).hexdigest()
+
+
+def app_root_identity(cwd):
+    return app_server.inode(Path(cwd).lstat())
+
+
+def refuse_unmanaged_app_endpoint(store, project):
+    with store.lock():
+        endpoints = [row['app_console'] for row in store.load()['jobs'].values()
+                     if row.get('project') == project and row.get('app_console')]
+    if any(not app_server.process_matches(record.get('endpoint', {}))
+           and app_server.process_matches(record['server'])
+           for record in endpoints):
+        raise QueueError('Original app-server is still running without its managed endpoint')
+
+
+def app_report_path(store, job):
+    return store.log_dir / f"handoff-{job['number']}-{job['handoff_nonce']}.final.json"
+
+
+def app_report(store, job, text, *, audit=None):
+    def rejected(reason):
+        if audit is not None:
+            audit(reason)
+        return False
+
+    if not text:
+        return rejected('missing_final_answer')
+    try:
+        raw = text.encode('utf-8')
+    except UnicodeError:
+        return rejected('report_encoding')
+    if len(raw) > handoff.MAX_REPORT:
+        return rejected('report_size')
+    try:
+        answer = json.loads(raw, object_pairs_hook=unique_object)
+        handoff.validate_report(job, answer)
+        _, diagnostic = handoff.project_report({**job, 'status': 'done', 'exit_code': 0}, answer)
+        if not handoff.has_detail(diagnostic):
+            return rejected(diagnostic)
+    except handoff.ReportRejected as exc:
+        return rejected(str(exc))
+    except (QueueError, TypeError, ValueError, KeyError, RecursionError):
+        return rejected('report_format')
+    path = app_report_path(store, job)
+    try:
+        with tempfile.NamedTemporaryFile(dir=path.parent, prefix=path.name + '.', delete=False) as report:
+            try:
+                report.write(raw)
+                report.flush()
+                os.fsync(report.fileno())
+                os.replace(report.name, path)
+            finally:
+                Path(report.name).unlink(missing_ok=True)
+        fd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+    except OSError:
+        return rejected('report_write')
+    if audit is not None:
+        audit(diagnostic)
+    return True
+
+
+def verify_app_job(cfg, store, job, *, observe=False):
+    cwd = secure_project_dir(cfg['project_roots'][job['project']])
+    if (job.get('worker_host') != cfg['worker_hostname']
+            or (not observe and not same_runtime(cfg, job))
+            or job.get('artifact_root') != cwd):
+        raise QueueError('App-server claim host, runtime or project differs')
+    # The detached endpoint owns the loaded code and policy for this turn.
+    # An observer may be a newer build. New turns still require admission
+    # against the currently selected runtime and the original approval.
+    current_policy(cfg, check_runtime=not observe)
+    if 'app_claim' in job and (job['app_claim'] != app_claim_binding(job)
+                               or job['app_root'] != app_root_identity(cwd)):
+        raise QueueError('App-server claim or project inode changed')
+    approval = job.get('preapproval')
+    binding = (approval or job).get('workspace_binding')
+    if job['mode'] == 'workspace-write' and managed_storage(cfg, job, cwd) != binding:
+        raise QueueError('App-server workspace binding changed')
+    identity = {**job, '_workspace_binding': binding}
+    if app_policy(cfg, store, identity, cwd, job.get('preapproval')) != job.get('app_sandbox'):
+        raise QueueError('App-server bound sandbox changed')
+    return cwd
+
+
+def app_session(api, store, cfg, job, server):
+    number = job['number']
+    key = str(number)
+    report = app_report_path(store, job)
+
+    def verify(current):
+        if (not current or current['digest'] != job['digest'] or current['id'] != job['id']
+                or current.get('handoff_nonce') != job['handoff_nonce']
+                or current.get('backend') != app_server.BACKEND
+                or current.get('app_claim') != job.get('app_claim')
+                or ('app_claim' in current and app_claim_binding(current) != job.get('app_claim'))):
+            raise app_server.Refused('App-server claim identity changed')
+        return current
+
+    def admit(origin):
+        if origin == 'queue':
+            verify_app_job(cfg, store, job)
+            return None
+        project_lock = None
+        try:
+            if origin in ('operator', 'continuation'):
+                lease = project_execution_lock(store, job['project'])
+                lease.__enter__()
+                project_lock = lease
+            verify_app_job(cfg, store, job)
+            if job.get('preapproval') and preapproval_snapshot(cfg, job, backend=app_server.BACKEND) != job['preapproval']:
+                raise QueueError('App-server preapproval changed before continuation')
+            rules.launch_check(Path(server.codex), server.cwd, store.tmp_dir)
+            with store.lock():
+                state = store.load()
+                current = verify(state['jobs'].get(key))
+                expected = ('done', 'failed', 'discarded') if session.closed else app_server.WAITING
+                if current['status'] not in expected or current.get('app_operator_request') == 'discard':
+                    raise QueueError('App-server job is not ready for operator continuation')
+                if session.closed:
+                    check_claim_order(state, number, job['project'], app_server.BACKEND, cfg,
+                                      continuing=True)
+                    current['app_closed_turn'] = server.record['server']
+                    store.save(state)
+            if not session.closed:
+                github = api if api is not None else GitHub(read_token(cfg), cfg['repository'])
+                github.validate_repo()
+                checked = validated_remote(github, store, cfg, number, app_server.WAITING)
+                if checked['id'] != job['id'] or checked['digest'] != job['digest']:
+                    raise QueueError('App-server Issue changed before continuation')
+                if checked.get('patches'):
+                    patches.verify_installed(checked['_patch_binding'], number, checked['patches'])
+                if checked.get('documents'):
+                    documents.verify_installed(checked['_document_binding'], number, checked['documents'])
+        except Exception:
+            if project_lock is not None:
+                project_lock.__exit__(*sys.exc_info())
+            raise app_server.Refused('Continuation refused by local approval or project state') from None
+        if project_lock is None:
+            return None
+
+        def release():
+            try:
+                if session.closed:
+                    with store.lock():
+                        state = store.load()
+                        current = verify(state['jobs'].get(key))
+                        current.pop('app_closed_turn', None)
+                        store.save(state)
+            finally:
+                project_lock.__exit__(None, None, None)
+        return release
+
+    def checkpoint(snapshot):
+        if session.closed:
             return
-    if any(job['status'] != 'unknown' for job in unresolved):
-        raise QueueError('Unresolved running claim; review before starting another job')
+        with store.lock():
+            state = store.load()
+            current = verify(state['jobs'].get(key))
+            if 'app_root' in current and app_root_identity(server.cwd) != current['app_root']:
+                raise app_server.Refused('App-server project inode changed')
+            if current['status'] == 'unknown' and current.get('app_console') == server.record:
+                # The original endpoint can drain a late ACK or terminal
+                # event. Ambiguous starts stay reserved for operator review.
+                diagnostic = current.get('app_recovery_diagnostic')
+                if diagnostic == 'turn_id_not_durable' and not snapshot['pending']:
+                    pass
+                elif (diagnostic in ('original_app_server_process_lost', 'original_endpoint_unavailable')
+                      and snapshot['outcome'] and not snapshot['pending']):
+                    current['status'] = 'running'
+                else:
+                    raise app_server.Refused('App-server claim needs operator review')
+            elif current['status'] not in ('running', *app_server.WAITING):
+                raise app_server.Refused('App-server claim is no longer active')
+            if current['status'] in app_server.WAITING and snapshot['pending']:
+                try:
+                    other = {'jobs': {k: row for k, row in state['jobs'].items() if k != key}}
+                    check_claim_order(other, number, job['project'], app_server.BACKEND, cfg, continuing=True)
+                except QueueError as exc:
+                    raise app_server.Refused(str(exc)) from None
+                current['status'] = 'running'
+                current.pop('app_operator_request', None)
+            current['app_turn_state'] = snapshot
+            current['thread_id'] = snapshot['thread']
+            if current.get('app_console') not in (None, server.record):
+                raise app_server.Refused('App-server endpoint binding changed')
+            current['app_console'] = server.record
+            if current['status'] != 'unknown':
+                current.pop('app_recovery_diagnostic', None)
+            store.save(state)
+
+    schema = handoff.schema({**job, '_handoff_nonce': job['handoff_nonce'], '_artifact_report': True})
+    def report_answer(text):
+        return app_report(store, job, text, audit=lambda reason: print(
+            f'APP_ENDPOINT: report #{number} {reason}', flush=True))
+
+    session = app_server.Session(server.rpc, server.cwd, job['app_sandbox'], schema, checkpoint,
+                                 report_answer, saved=job.get('app_turn_state'),
+                                 admit=admit, launch_lease=lambda: policy_lease(cfg.get('_preapproval_config_path')))
+    session.number = number
+    session.claim = job.get('app_claim')
+    server.attach(session)
+    return session, report
+
+
+def settle_app_job(api, store, cfg, job, session, result, report):
+    number = job['number']
+    if result in app_server.WAITING:
+        with store.lock():
+            state = store.load()
+            current = state['jobs'][str(number)]
+            snapshot = current.get('app_turn_state', {})
+            if current['status'] == 'running' and snapshot.get('outcome') in (result, 'completed'):
+                if snapshot.get('outcome') == 'completed' and snapshot.get('turns'):
+                    snapshot['turns'][-1]['outcome'] = result
+                snapshot['outcome'] = result
+                current['status'] = result
+                store.save(state)
+        worker_event(store, 'app_waiting', number, app_server.BACKEND, job['mode'])
+        print(f'WAITING #{number} status={result}', flush=True)
+        return 0
+    if result is None:
+        # Keep the Issue open and the project reserved for evidence-based review.
+        with store.lock():
+            state = store.load()
+            current = state['jobs'][str(number)]
+            if current['status'] == 'running':
+                current['status'] = 'unknown'
+                store.save(state)
+        worker_event(store, 'unknown', number, app_server.BACKEND, job['mode'])
+        return 2
+    try:
+        status = {'completed': 'done', 'discarded': 'discarded', 'failed': 'failed'}[result]
+        return finalize_job(api, store, cfg, number, status, 0 if status == 'done' else 1,
+                            report if status == 'done' else None)
+    finally:
+        if session is not None:
+            with session.lock:
+                session.closed = True
+
+
+def app_console_target(store, job, cfg, *, verify_peer=False):
+    cwd = verify_app_job(cfg, store, job, observe=True)
+    endpoint = job.get('app_console')
+    if not endpoint or not job.get('thread_id') or not app_server.binding_ok(endpoint, store.tmp_dir.resolve()):
+        raise QueueError('Identitu projektové konzole app-server nelze ověřit.')
+    with store.lock():
+        newer = any(row.get('backend') == app_server.BACKEND and row.get('project') == job['project']
+                    and row.get('app_console') == endpoint and row.get('thread_id') != job['thread_id']
+                    and row.get('started_at', 0) >= job.get('started_at', 0)
+                    for row in store.load()['jobs'].values())
+    if newer:
+        raise QueueError('App-server konzole patří novější úloze projektu.')
+    if verify_peer and 'endpoint' in endpoint:
+        observed = app_server.observe_endpoint(endpoint, store.tmp_dir.resolve(), job['app_claim'])
+        if observed.get('thread') != job['thread_id']:
+            raise QueueError('Identita threadu projektové konzole se změnila.')
+    return app_server.tui_argv(cfg['codex_bin'], endpoint['socket'], cwd, job['thread_id'])
+
+
+def run_app_recovery_logged(api, store, cfg, number):
+    try:
+        resume_app_job(api, store, cfg, number)
+    except SchedulingDelay:
+        # Another Worker still holds the lease. Revisit it on the next sweep.
+        return
+    except (OSError, RuntimeError, ValueError, QueueError, subprocess.SubprocessError) as exc:
+        # Keep recovery eligible after transport or policy preflight errors.
+        print(f'APP_RECOVERY #{number}: {type(exc).__name__}', file=sys.stderr, flush=True)
+
+
+def launch_app_endpoint(store, cfg, job, prompt):
+    # The anonymous bootstrap pipe carries one approved prompt. It reaches EOF
+    # immediately, and is never the upstream Codex or TUI connection.
+    root = store.tmp_dir.parent.parent
+    args = [sys.executable, '-E', '-s', '-B', str(Path(__file__).resolve()), '--app-endpoint']
+    with contextlib.ExitStack() as stack:
+        log = stack.enter_context(tempfile.NamedTemporaryFile(
+            dir=store.log_dir, prefix='app-endpoint-', suffix='.log', delete=False))
+        child = subprocess.Popen(args, stdin=subprocess.PIPE, stdout=log, stderr=log,
+                                 env=app_server.clean_env(), start_new_session=True)
+        threading.Thread(target=child.wait, daemon=True).start()
+        with child.stdin:
+            child.stdin.write(json.dumps({'root': str(root), 'cfg': cfg, 'number': job['number'],
+                                          'claim': job['app_claim'], 'prompt': prompt}).encode())
+    return child
+
+
+def app_endpoint_main():
+    data = sys.stdin.buffer.read(MAX_RESPONSE + 1)
+    sys.stdin.close()
+    if len(data) > MAX_RESPONSE:
+        raise QueueError('App-server bootstrap exceeds limit')
+    request = json.loads(data)
+    store = Store(Path(request['root']))
+    run_app_endpoint(store, request['cfg'], request['number'], request['claim'], request['prompt'])
+
+
+def run_app_endpoint(store, cfg, number, claim, prompt, *, server_factory=app_server.ProjectServer,
+                     api=None):
+    key = str(number)
+    with store.lock():
+        job = store.load()['jobs'][key]
+    if (job.get('app_claim') != claim or job.get('backend') != app_server.BACKEND
+            or not re.fullmatch(r'[A-Za-z0-9_-]{1,64}', job['project'])
+            or hashlib.sha256(prompt.encode()).hexdigest() != job.get('app_prompt_digest')):
+        raise QueueError('App-server bootstrap claim changed')
+    cwd = verify_app_job(cfg, store, job)
+    refuse_unmanaged_app_endpoint(store, job['project'])
+    lock = store.state_dir / f"project-{job['project']}.app-server.lock"
+    with contextlib.ExitStack() as stack:
+        # The previous terminal session yields the same project slot when a
+        # new claim appears. Bound the wait for that process to close stdio.
+        deadline = time.monotonic() + 10
+        while True:
+            try:
+                stack.enter_context(_queue_file_lock(lock, fcntl.LOCK_EX, 'Original endpoint still owns project'))
+                break
+            except QueueError as exc:
+                if str(exc) != 'Original endpoint still owns project':
+                    raise
+                if time.monotonic() >= deadline:
+                    raise
+                time.sleep(0.1)
+        with store.lock():
+            current = store.load()['jobs'][key]
+            if current != job or current['status'] != 'running' or current.get('app_turn_state'):
+                raise QueueError('App-server bootstrap was already used or withdrawn')
+        server = server_factory(cfg['codex_bin'], cwd, store.tmp_dir.resolve(), store.log_dir,
+                                independent=True)
+        stack.callback(server.close)
+        session, _ = app_session(api, store, cfg, job, server)
+        with session.lock:
+            session.save()  # Bind the original endpoint before any upstream mutation.
+        session.new_thread()
+        worker_event(store, 'launch_started', number, app_server.BACKEND, job['mode'])
+        try:
+            session.start([{'type': 'text', 'text': prompt}], origin='queue')
+        except app_server.RpcRejected as exc:
+            print(f'APP_ENDPOINT: {exc}', file=sys.stderr, flush=True)
+        while not server.rpc.dead and not session.lost:
+            with session.lock, store.lock():
+                jobs = store.load()['jobs']
+                current = jobs.get(key)
+                if (not current or current.get('app_claim') != claim or app_claim_binding(current) != claim
+                        or current.get('app_console') != server.record):
+                    print(f'APP_ENDPOINT: shutdown #{number} claim_withdrawn', flush=True)
+                    return
+                session.closed = current['status'] in ('done', 'failed', 'discarded')
+                if current['status'] == 'waiting_report' and session.state['outcome'] == 'completed':
+                    session.state = copy.deepcopy(current['app_turn_state'])
+                    session.observed_state = copy.deepcopy(session.state)
+                replace = session.closed and not session.state['active'] and not session.state['pending'] and any(
+                    row.get('project') == job['project'] and row.get('backend') == app_server.BACKEND
+                    and row.get('status') == 'running' and row.get('app_claim') != claim
+                    for row in jobs.values())
+                if replace:
+                    print(f'APP_ENDPOINT: shutdown #{number} terminal_replaced', flush=True)
+                    return
+                resume = (current['status'] in app_server.WAITING
+                          and current.get('app_operator_request') == 'resume')
+            if resume:
+                try:
+                    session.start([{'type': 'text', 'text': CONTINUATION_TEXT}], origin='continuation')
+                except app_server.RpcRejected as exc:
+                    print(f'APP_ENDPOINT: {exc}', file=sys.stderr, flush=True)
+                except app_server.Refused:
+                    pass  # Admission may currently be busy. The durable intent prevents replay.
+            time.sleep(0.25)
+        print(f'APP_ENDPOINT: shutdown #{number} upstream_unavailable', flush=True)
+
+
+def mark_app_review(store, job, reason):
+    with store.lock():
+        state = store.load()
+        current = state['jobs'].get(str(job['number']))
+        if current == job:
+            current['status'] = 'unknown'
+            current['app_recovery_diagnostic'] = reason
+            current.pop('app_operator_request', None)
+            store.save(state)
+            return True
+    return False
+
+
+def watch_app_session(api, store, cfg, job, *, child=None):
+    """Observe one exact claim. This path has no endpoint/turn creation operation."""
+    number = job['number']
+    observing = None
+    bound = job.get('app_console')
+    inconsistent = 0
+    while True:
+        with store.lock():
+            current = store.load()['jobs'].get(str(number))
+        if (not current or current.get('handoff_nonce') != job['handoff_nonce']
+                or current.get('app_claim') != job.get('app_claim')
+                or current['status'] not in ('running', *app_server.WAITING)):
+            return
+        snap = current.get('app_turn_state', {})
+        endpoint = current.get('app_console')
+        try:
+            verify_app_job(cfg, store, current, observe=True)
+        except (QueueError, OSError, ValueError, RuntimeError, KeyError):
+            if mark_app_review(store, current, 'original_claim_policy_changed'):
+                return 2
+            continue
+        if bound is not None and endpoint != bound:
+            if mark_app_review(store, current, 'original_endpoint_binding_changed'):
+                return 2
+            continue
+        bound = endpoint
+        turns = snap.get('turns', [])
+        last = turns[-1] if turns else {}
+        # Terminal records are written by Session after exact turn correlation.
+        # They remain usable after socket loss, regardless of report availability.
+        exact_thread = bool(snap.get('thread') and snap['thread'] == current.get('thread_id'))
+        result = snap.get('outcome')
+        terminal = (exact_thread and endpoint and not snap.get('active') and not snap.get('pending')
+                    and result in ('completed', 'failed', *app_server.WAITING)
+                    and ((last.get('id') and last.get('outcome') == result)
+                         or (snap.get('rejected') is True and result in ('failed', 'waiting_rate', 'waiting_limit'))))
+        if current['status'] == 'running' and terminal:
+            return settle_app_job(api, store, cfg, current, None, result, app_report_path(store, job))
+        if not endpoint and child is not None and child.poll() is None:
+            time.sleep(0.1)
+            continue
+        if not endpoint:
+            reason = 'no_durable_start_intent'
+        elif not snap.get('thread') or snap.get('pending') or (not snap.get('active') and not snap.get('outcome')):
+            # During initial startup this observer can wait for the child to
+            # checkpoint an ID. A restarted Worker cannot infer an accepted ID.
+            if (child is not None and child.poll() is None
+                    and app_server.process_matches(endpoint['server'])):
+                time.sleep(0.1)
+                continue
+            reason = 'turn_id_not_durable' if snap.get('pending') else 'no_durable_start_intent'
+        elif not exact_thread or (snap.get('active') and snap['active'] != last.get('id')):
+            reason = 'thread_binding_changed'
+        elif result and not terminal:
+            reason = 'terminal_evidence_mismatch'
+        elif 'endpoint' not in endpoint:
+            reason = 'legacy_endpoint_owned_by_worker'
+        elif not app_server.process_matches(endpoint['server']):
+            reason = 'original_app_server_process_lost'
+        else:
+            try:
+                observed = app_server.observe_endpoint(endpoint, store.tmp_dir.resolve(), job['app_claim'])
+            except (app_server.AppServerError, OSError, ValueError, KeyError, TypeError):
+                reason = 'original_endpoint_unavailable'
+            else:
+                # The endpoint can finish or accept steering between the state
+                # read and the RPC. Re-read state before diagnosing a mismatch.
+                if observed == snap:
+                    inconsistent = 0
+                    if current['status'] in app_server.WAITING:
+                        return
+                    if child is None and snap.get('active') and observing != snap['active']:
+                        observing = snap['active']
+                        print(f'APP_OBSERVING #{number}: original active turn', flush=True)
+                    time.sleep(0.5)
+                    continue
+                with store.lock():
+                    if store.load()['jobs'].get(str(number)) != current:
+                        continue
+                inconsistent += 1
+                if inconsistent < 3:
+                    time.sleep(0.1)
+                    continue
+                reason = 'original_turn_binding_changed'
+        if mark_app_review(store, current, reason):
+            worker_event(store, 'unknown', number, app_server.BACKEND, job['mode'])
+            return 2
+
+
+def resume_app_job(api, store, cfg, number):
+    with store.lock():
+        job = store.load()['jobs'].get(str(number))
+    if not job or job.get('backend') != app_server.BACKEND:
+        return
+    if job['status'] in app_server.WAITING:
+        if job.get('app_operator_request') != 'discard':
+            # Continuations are consumed by the still-bound endpoint. The
+            # observer will see the new exact turn on the next sweep.
+            return watch_app_session(api, store, cfg, job)
+        with project_execution_lock(store, job['project']):
+            with store.lock():
+                state = store.load()
+                current = state['jobs'][str(number)]
+                if current != job:
+                    return
+                current['status'] = 'running'
+                current.pop('app_operator_request', None)
+                store.save(state)
+            return settle_app_job(api, store, cfg, job, None, 'discarded', None)
+    if job['status'] == 'running':
+        with project_execution_lock(store, job['project']):
+            return watch_app_session(api, store, cfg, job)
 
 
 def _execute_claimed(api, store, cfg, number, backend, leases, locked_project):
@@ -1668,14 +2530,14 @@ def _execute_claimed(api, store, cfg, number, backend, leases, locked_project):
         snapshot = job.get('preapproval')
         binding = (snapshot if automatic else job).get('workspace_binding')
         approved_project = job['project']
+        if backend == app_server.BACKEND and locked_project != approved_project:
+            raise QueueError('App-server requires the approved project execution lock')
     if cfg.get('_runtime') or not automatic:
         current_policy(cfg)
     api.validate_repo()
-    allowed = (('preapproved',) if automatic else
-               ({"exec": ("approved",), "screen": ("approved-screen",),
-                 "project-screen": ("approved-project-screen",)})[backend])
+    allowed = ('preapproved',) if automatic else (APPROVALS[backend],)
     item = validated_remote(api, store, cfg, number, allowed)
-    if backend == 'project-screen' and item['project'] != approved_project:
+    if backend in ('project-screen', app_server.BACKEND) and item['project'] != approved_project:
         raise QueueError('Approved project changed before admission')
     project_dir = secure_project_dir(cfg["project_roots"][item["project"]])
     if automatic and project_dir != snapshot['root']:
@@ -1726,6 +2588,11 @@ def _execute_claimed(api, store, cfg, number, backend, leases, locked_project):
             raise QueueError(f'Ověření projektových příkazových pravidel: {exc}') from None
 
     check_rules()
+    if backend == app_server.BACKEND:
+        sandbox = app_policy(cfg, store, item, project_dir, snapshot)
+        with store.lock():
+            check_claim_order(store.load(), number, approved_project, backend, cfg)
+        refuse_unmanaged_app_endpoint(store, approved_project)
     if backend == "project-screen":
         # An occupied project is WAITING, never an unknown/consumed approval.
         # Admission is covered by the Queue lock (global or project-scoped).
@@ -1791,11 +2658,13 @@ def _execute_claimed(api, store, cfg, number, backend, leases, locked_project):
         checked = recheck_project_request()
         if item.get('patches'):
             item['_patch_payloads'] = checked['_patch_payloads']
-    elif automatic or attachment_request(item):
+    elif backend == app_server.BACKEND or automatic or attachment_request(item):
         if item.get('patches'):
             api.validate_repo()
         checked = validated_remote(api, store, cfg, number, allowed)
-        if checked['digest'] != item['digest']:
+        if (checked['digest'] != item['digest'] or checked['id'] != item['id']
+                or checked.get('_document_binding') != item.get('_document_binding')
+                or checked.get('_patch_binding') != item.get('_patch_binding')):
             raise QueueError('Approved request changed before claim')
         if item.get('patches'):
             item['_patch_payloads'] = checked['_patch_payloads']
@@ -1803,7 +2672,7 @@ def _execute_claimed(api, store, cfg, number, backend, leases, locked_project):
         item['_document_payloads'] = checked['_document_payloads']
     # Hold the shared local policy lease through installation and claim publication.
     policy_path = (cfg.get('_preapproval_config_path') if
-                   cfg.get('_runtime') or backend == 'project-screen' or attachment_request(item) else None)
+                   cfg.get('_runtime') or backend in ('project-screen', app_server.BACKEND) or attachment_request(item) else None)
     with policy_lease(policy_path), store.lock():
         current_policy(cfg)
         state = store.load()
@@ -1875,6 +2744,7 @@ def _execute_claimed(api, store, cfg, number, backend, leases, locked_project):
             item['_project_anchor'] = (view, anchor)
         job["status"] = "running"
         job.pop('block', None)
+        job.pop('queue_wait', None)
         job.pop('patch_block', None)
         job.pop('document_block', None)
         job["backend"] = backend
@@ -1882,14 +2752,22 @@ def _execute_claimed(api, store, cfg, number, backend, leases, locked_project):
         job["started_at"] = int(time.time())
         # Opt in only at a NEW claim, never by migrating terminal/running jobs.
         # Issues 1--12 are explicitly outside the automatic publication scope.
-        if number >= 13:
+        if number >= 13 or backend == app_server.BACKEND:
             job["handoff_version"] = 1
             job["handoff_artifacts_required"] = True
             job["handoff_nonce"] = uuid.uuid4().hex
             item["_handoff_nonce"] = job["handoff_nonce"]
             item["_artifact_report"] = True
+        if backend == app_server.BACKEND:
+            job['app_sandbox'] = sandbox
         job['artifact_root'] = project_dir
         job['request_body_digest'] = item.get('request_body_digest', item['digest'])
+        if backend == app_server.BACKEND:
+            job['app_root'] = app_root_identity(project_dir)
+            item['_handoff_report_path'] = app_report_path(store, job)
+            prompt = prompt_for(item)
+            job['app_prompt_digest'] = hashlib.sha256(prompt.encode()).hexdigest()
+            job['app_claim'] = app_claim_binding(job)
         store.save(state)
     worker_event(store, "claimed", number, backend, item["mode"])
     report_path = None
@@ -1898,6 +2776,9 @@ def _execute_claimed(api, store, cfg, number, backend, leases, locked_project):
         item["_handoff_schema_path"] = store.tmp_dir / (name + ".schema.json")
         report_path = store.log_dir / (name + ".final.json")
         item["_handoff_report_path"] = report_path
+    if backend == app_server.BACKEND:
+        child = launch_app_endpoint(store, cfg, job, prompt)
+        return watch_app_session(api, store, cfg, job, child=child)
     outpath = store.log_dir / f"issue-{number}.stdout.log"
     errpath = store.log_dir / f"issue-{number}.stderr.log"
     env = os.environ.copy()
@@ -1944,6 +2825,7 @@ def _execute_claimed(api, store, cfg, number, backend, leases, locked_project):
             rules.launch_check(codex, project_dir, store.tmp_dir, env=env)
             worker_event(store, "launch_started", number, backend, item["mode"])
             item['_bind_exec_console'] = lambda *streams: bind_exec_console(store, item, streams)
+            item['_bind_exec_process'] = lambda pid: bind_exec_process(store, item, pid)
             exit_code = run_exec(cmd, project_dir, env, item, outpath, errpath)
         else:
             raise QueueError("Unrecognized backend: execution refused")
@@ -1952,9 +2834,18 @@ def _execute_claimed(api, store, cfg, number, backend, leases, locked_project):
         reason = str(exc) if isinstance(exc, (ProjectScreenError, WorkspaceStorageError, rules.RulesError)) else type(exc).__name__
         print(f"Local Codex launch failed: {reason}", file=sys.stderr)
     status = ("done" if exit_code == 0 else "failed") if result_known else "unknown"
+    return finalize_job(api, store, cfg, number, status, exit_code, report_path)
+
+
+def finalize_job(api, store, cfg, number, status, exit_code, report_path):
+    result_known = status != 'unknown'
     with store.lock():
         claimed = store.load()["jobs"].get(str(number))
+    item = claimed or {}
+    backend = item.get('backend')
     committed = False
+    if backend == app_server.BACKEND and claimed['status'] in ('done', 'failed', 'discarded'):
+        return claimed['exit_code']
     if claimed and claimed["status"] == "running":
         finished = copy.deepcopy(claimed)
         finished.update(status=status, exit_code=exit_code, finished_at=int(time.time()))
@@ -1967,6 +2858,8 @@ def _execute_claimed(api, store, cfg, number, backend, leases, locked_project):
             finished["handoff"] = {"phase": "pending", "body": body,
                                    "report_diagnostic": diagnostic,
                                    "diagnostic": "publication_pending", "attempts": 0}
+        if backend == app_server.BACKEND:
+            finished['app_receipt'] = 'pending'
         with store.lock():
             state = store.load()
             if state["jobs"].get(str(number)) == claimed:
@@ -1975,32 +2868,68 @@ def _execute_claimed(api, store, cfg, number, backend, leases, locked_project):
                 store.save(state)
                 committed = True
     if not committed:
-        worker_event(store, "unknown", number, backend, item["mode"])
+        worker_event(store, "unknown", number, backend, item.get("mode"))
         print(f"WARNING #{number}: claim changed during execution; local review required", file=sys.stderr)
         return exit_code
     worker_event(store, "turn_completed" if status == "done" else "unknown" if status == "unknown" else "failed", number, backend, item["mode"])
-    if status in ('done', 'failed') and "_handoff_nonce" in item:
+    if status in ('done', 'failed') and item.get('handoff_nonce'):
         try:
             publish_artifacts(api, store, cfg, number)
         except (QueueError, OSError, ValueError):
             print(f'ARTIFACT #{number}: publication unavailable; use publish-artifacts to retry', file=sys.stderr)
-    # Keep the legacy receipt and all its public metadata.
-    note = (f"G2C-QUEUE/1\nworker={cfg['worker_hostname']}\n"
-            f"request_sha256={item['digest']}\nstatus={status}\nexit_code={exit_code}\n"
-            "Output is stored locally. A short automatic handoff is separate; "
-            "longer manual summaries use publish-summary.")
     try:
-        api.comment(number, note)
-        api.close(number)
+        if backend == app_server.BACKEND:
+            publish_app_receipt(api, store, cfg, number)
+        else:
+            api.comment(number, result_receipt(cfg, {**item, 'status': status, 'exit_code': exit_code}))
+            api.close(number)
     except QueueError:
         print(f"WARNING #{number}: local result saved; GitHub receipt update failed", file=sys.stderr)
-    if "_handoff_nonce" in item:
+    if item.get("handoff_nonce"):
         try:
             publish_handoff(api, store, cfg, number)
         except QueueError as exc:
             print(f"HANDOFF #{number}: {exc}", file=sys.stderr, flush=True)
     print(f"FINISHED #{number} status={status} exit={exit_code}")
     return exit_code
+
+
+def result_receipt(cfg, job):
+    return (f"G2C-QUEUE/1\nworker={cfg['worker_hostname']}\n"
+            f"request_sha256={job['digest']}\nstatus={job['status']}\nexit_code={job['exit_code']}\n"
+            "Output is stored locally. A short automatic handoff is separate; "
+            "longer manual summaries use publish-summary.")
+
+
+def publish_app_receipt(api, store, cfg, number):
+    with publication(store, number) as (job, save):
+        if not job or job.get('app_receipt') in (None, 'closed'):
+            return
+        api.validate_repo()
+        issue = api.issue(number)
+        if (issue.get('id'), issue.get('number')) != (job['id'], number):
+            raise QueueError('App-server receipt Issue identity mismatch')
+        note = result_receipt(cfg, job)
+        if job['app_receipt'] == 'pending':
+            job['app_receipt'] = 'posting'
+            save()
+            try:
+                api.comment(number, note)
+            except PostRejected:
+                job['app_receipt'] = 'pending'
+                save()
+                raise
+            job['app_receipt'] = 'posted'
+            save()
+        elif job['app_receipt'] == 'posting':
+            actor = api.actor_id()
+            if not any((row.get('user') or {}).get('id') == actor and row.get('body') == note
+                       for row in api.issue_comments(number)):
+                raise QueueError('App-server receipt delivery uncertain; no repost')
+        if issue.get('state') != 'closed':
+            api.close(number)
+        job['app_receipt'] = 'closed'
+        save()
 
 
 def prepare_report(item):
@@ -2054,6 +2983,11 @@ def run_exec(cmd, project_dir, env, item, outpath, errpath):
             proc = subprocess.Popen(cmd, cwd=project_dir, env=env, stdin=subprocess.PIPE,
                                     stdout=fout, stderr=ferr, start_new_session=True)
             try:
+                if '_bind_exec_process' in item:
+                    try:
+                        item['_bind_exec_process'](proc.pid)
+                    except (OSError, ValueError, QueueError):
+                        print('EXEC_PROCESS_OBSERVATION_UNAVAILABLE', file=sys.stderr, flush=True)
                 proc.communicate(prompt_for(item).encode("utf-8"), timeout=60 * 60)
                 exit_code = proc.returncode
             except subprocess.TimeoutExpired:
@@ -2075,10 +3009,31 @@ def run_exec(cmd, project_dir, env, item, outpath, errpath):
 def _run_one_logged(api, store, cfg, number, backend):
     try:
         return run_one(api, store, cfg, number, backend)
+    except SchedulingDelay as exc:
+        if not exc.claims and exc.issue is None:
+            # A different Worker may have claimed between scheduling and flock.
+            with store.lock():
+                state = store.load()
+                job = state['jobs'].get(str(number))
+            if not job or job['status'] not in APPROVED_STATES:
+                return
+            try:
+                check_claim_order(state, number, job['project'], backend, cfg)
+            except SchedulingDelay as delay:
+                exc = delay
+            else:
+                # Flock identifies the occupied scope, not the owning claim.
+                # An unresolved claim in that scope prevents an assumption
+                # that another Worker is just doing normal preflight.
+                claims = [row for row in state['jobs'].values()
+                          if row['number'] != number and unresolved_claim(row)
+                          and row['status'] not in app_server.WAITING
+                          and (row['project'] == job['project'] if exc.code == 'project_busy'
+                               else not shared_backend(backend, cfg) or not shared_backend(row.get('backend'), cfg))]
+                exc = SchedulingDelay(str(exc), exc.code, claims=claims)
+        remember_delay(store, cfg, number, backend, exc, {})
     except QueueError as exc:
         _remember_block(store, number, backend, str(exc))
-        worker_event(store, "blocked", number, backend)
-        print(f'BLOCKED #{number}: {exc}', file=sys.stderr, flush=True)
     except Exception as exc:
         worker_event(store, "unknown", number, backend)
         # Never print process environment, GitHub responses or task contents.
@@ -2100,51 +3055,65 @@ def _reap_parallel(inflight):
 def _dispatch_parallel(api, store, cfg, pool, inflight, jobs, attempted=None):
     """Submit only work with a slot. The claim transaction rechecks durable admission."""
     _reap_parallel(inflight)
-    parallel = parallel_enabled(cfg)
-    capacity = parallel_capacity(cfg) if parallel else 1
     with store.lock():
-        claims = [job for job in store.load()['jobs'].values() if unresolved_claim(job)]
-    claimed = {job['number'] for job in claims}
-    occupied = len(claims) + sum(number not in claimed for number, _ in inflight.values())
-    legacy_active = None in inflight or any(job.get('backend') != 'project-screen' for job in claims)
-    claimed_projects = {job.get('project') for job in claims}
-    selected = set()
+        state = copy.deepcopy(store.load())
+    claims = [job for job in state['jobs'].values() if unresolved_claim(job)]
+    parallel = uses_parallel_slots(cfg, [*jobs, *((j['number'], j) for j in claims)])
+    capacity = parallel_capacity(cfg) if parallel else 1
+    occupying = [job for job in claims if job['status'] not in app_server.WAITING]
+    claimed = {job['number'] for job in occupying}
+    occupied = len(occupying) + sum(number not in claimed for number, _ in inflight.values())
+    legacy_active = None in inflight or any(not shared_backend(job.get('backend'), cfg) for job in occupying)
+    for claim in sorted(claims, key=lambda row: row['number']):
+        if claim.get('backend') != app_server.BACKEND or claim['project'] in inflight:
+            continue
+        number, project = claim['number'], claim['project']
+        if claim['status'] == 'running' or (
+                claim['status'] in app_server.WAITING and claim.get('app_operator_request')
+                and (claim['app_operator_request'] == 'discard' or not legacy_active and occupied < capacity)):
+            inflight[project] = (number, pool.submit(run_app_recovery_logged, api, store, cfg, number))
+    verified = {}
     for number, job in sorted(jobs):
+        if state['jobs'].get(str(number)) != job:
+            continue
         project = job.get('project')
-        first = project not in selected
-        selected.add(project)
         try:
             backend = approved_backend(job)
-        except QueueError as exc:
-            worker_event(store, "blocked", number)
-            print(f'BLOCKED #{number}: {exc}', file=sys.stderr, flush=True)
-            continue
-        if not first and (parallel or backend == 'project-screen'):
-            _remember_block(store, number, backend, 'Earlier project approval (FIFO)')
-            continue
-        if attempted is not None and number in attempted:
+        except QueueError:
             continue
         if any(number == running for running, _ in inflight.values()):
             continue
-        shared = parallel and backend == 'project-screen'
-        if shared and (project in inflight or project in claimed_projects):
-            reason = ('project_busy: unresolved project claim' if project in claimed_projects
-                      else 'project_busy: Queue owns project')
-        elif shared and legacy_active:
-            reason = 'legacy exclusivity'
-        elif shared and occupied >= capacity:
-            reason = 'Queue execution capacity occupied'
-        elif not shared and (inflight or any(j['status'] != 'unknown' for j in claims)):
-            reason = 'legacy exclusivity' if parallel else 'serial execution'
-        else:
-            inflight[project if shared else None] = (
-                number, pool.submit(_run_one_logged, api, store, cfg, number, backend))
-            if attempted is not None:
-                attempted.add(number)
-            occupied += 1
-            legacy_active = legacy_active or not shared
+        approval_issue = None
+        if job.get('worker_host', cfg['worker_hostname']) != cfg['worker_hostname']:
+            approval_issue = 'Approval backend/host mismatch'
+        elif not same_runtime(cfg, job):
+            approval_issue = 'Approval belongs to another runtime generation; approve again'
+        if approval_issue:
+            _remember_block(store, number, backend, approval_issue)
+            # Keep the existing admission path responsible for invalidating
+            # this approval once it can take the execution lock.
+        shared = shared_backend(backend, cfg)
+        try:
+            check_claim_order(state, number, project, backend, cfg)
+            if project in inflight:
+                raise SchedulingDelay('Project execution lease held', 'project_busy', issue=inflight[project][0])
+            if None in inflight or (not shared and inflight):
+                predecessor = inflight[None][0] if None in inflight else (
+                    min(n for n, _ in inflight.values()) if inflight else None)
+                raise SchedulingDelay('Exclusive execution lease held', 'execution_busy', issue=predecessor)
+            if shared and occupied >= capacity:
+                raise SchedulingDelay('Queue execution capacity occupied', 'capacity')
+        except SchedulingDelay as delay:
+            if not approval_issue:
+                remember_delay(store, cfg, number, backend, delay, verified)
             continue
-        _remember_block(store, number, backend, reason)
+        if attempted is not None and number in attempted:
+            continue
+        inflight[project if shared else None] = (
+            number, pool.submit(_run_one_logged, api, store, cfg, number, backend))
+        if attempted is not None:
+            attempted.add(number)
+        occupied += 1
 
 
 def _approved_jobs(store):
@@ -2158,25 +3127,29 @@ def run_approved(api, store, cfg, *, pool=None, inflight=None, attempted=None):
         require_runnable_backend(execution_backend(cfg), cfg)
         reconcile_handoffs(api, store, cfg)
     jobs = _approved_jobs(store)
-    if parallel_enabled(cfg):
+    with store.lock():
+        claims = [(job['number'], job) for job in store.load()['jobs'].values() if unresolved_claim(job)]
+    parallel = uses_parallel_slots(cfg, [*jobs, *claims])
+    if parallel:
         validate_parallel_roots(cfg)
     if pool is not None:
         if inflight is None:
             raise QueueError('Worker flight registry missing')
         if attempted is not None:
             attempted.intersection_update(number for number, _ in jobs)
+            attempted.difference_update(number for number, job in jobs
+                                        if job.get('queue_wait') or (isinstance(job.get('block'), dict)
+                                        and job['block'].get('code') == 'claim_unverified'))
         _dispatch_parallel(api, store, cfg, pool, inflight, jobs, attempted)
         if attempted is not None and not inflight:
             # Retry a blocked head after each sweep, after other projects had a chance.
             attempted.clear()
         return
-    if not parallel_enabled(cfg):
+    if not parallel:
         for number, job in sorted(jobs):
             try:
                 backend = approved_backend(job)
-            except QueueError as exc:
-                worker_event(store, "blocked", number)
-                print(f'BLOCKED #{number}: {exc}', file=sys.stderr, flush=True)
+            except QueueError:
                 continue
             _run_one_logged(api, store, cfg, number, backend)
         return
@@ -2189,11 +3162,15 @@ def run_approved(api, store, cfg, *, pool=None, inflight=None, attempted=None):
         while True:
             before = len(attempted)
             _dispatch_parallel(api, store, cfg, owned, local, jobs, attempted=attempted)
-            if len(attempted) == before:
-                break
+            recovering = [number for number, _ in local.values() if number not in attempted]
             for number, future in list(local.values()):
                 future.result()
             _reap_parallel(local)
+            if len(attempted) == before:
+                with store.lock():
+                    state = store.load()
+                if not any(not unresolved_claim(state['jobs'][str(number)]) for number in recovering):
+                    break
             jobs = _approved_jobs(store)
 
 
@@ -2610,8 +3587,21 @@ def correct_handoff(api, store, cfg, number, digest):
 
 def reconcile_handoffs(api, store, cfg):
     with store.lock():
-        jobs = [j["number"] for j in store.load()["jobs"].values()
-                if j.get("handoff") and j["handoff"]["phase"] != "published"]
+        rows = list(store.load()['jobs'].values())
+    for row in rows:
+        if row.get('app_receipt') and any(
+                artifact['phase'] != 'published' or artifact['notice'] != 'published'
+                for artifact in row.get('artifact_outbox', [])):
+            try:
+                publish_artifacts(api, store, cfg, row['number'])
+            except (QueueError, OSError, ValueError):
+                print(f"ARTIFACT #{row['number']}: reconciliation pending", file=sys.stderr, flush=True)
+        if row.get('app_receipt') in ('pending', 'posting', 'posted'):
+            try:
+                publish_app_receipt(api, store, cfg, row['number'])
+            except (QueueError, OSError, ValueError):
+                print(f"RECEIPT #{row['number']}: reconciliation pending", file=sys.stderr, flush=True)
+    jobs = [j['number'] for j in rows if j.get('handoff') and j['handoff']['phase'] != 'published']
     for number in sorted(jobs):
         try:
             publish_handoff(api, store, cfg, number)
@@ -2702,22 +3692,35 @@ def require_worker_process_stop():
 
 
 def legacy_resume_pending(store, job):
-    if job.get('backend') != 'screen' or job['status'] != 'done' or not job.get('screen_slot'):
+    name = job.get('screen_slot')
+    if job.get('backend') != 'screen' or job['status'] != 'done' or name is None:
         return False
     import gpt2codex_queue_screen as slots
 
-    name = job['screen_slot']
-    if not isinstance(name, str) or not re.fullmatch(r'q[0-9]+-[0-9a-f]{12}', name):
+    number = job.get('number')
+    if (type(number) is not int or number <= 0 or not isinstance(name, str)
+            or not slots.SLOT_RE.fullmatch(name) or not name.startswith(f'q{number}-')):
         return True
     try:
-        slot = store.log_dir / 'screens' / name
+        root = slots.private(store.log_dir, True) / 'screens'
+        try:
+            slot = slots.private(slots.private(root, True) / name, True)
+        except FileNotFoundError:
+            # A completed claim can outlive its slot. An old runner could
+            # still be between the turn result and automatic TUI startup.
+            return slots.legacy_slot_process_present(name)
+
         phase = slots.read(slot / 'phase.json')
-        if (phase.get('phase') == 'turn_finished' and phase.get('automatic_resume') is False
-                and job.get('thread_id') == phase.get('thread_id')
-                and slots.completed_turn(slot, phase)):
+        if job.get('thread_id') != phase.get('thread_id') or not slots.completed_turn(slot, phase):
+            return True
+        stage = phase.get('phase')
+        if stage == 'tui_ready':
+            slots.identity(slot)
             return False
-        return phase.get('phase') not in ('tui_starting', 'tui_ready', 'tui_exited', 'tui_failed')
-    except (OSError, RuntimeError, ValueError, AttributeError):
+        if stage in ('tui_exited', 'tui_failed'):
+            return False
+        return stage != 'turn_finished' or phase.get('automatic_resume') is not False
+    except (OSError, RuntimeError, ValueError, AttributeError, KeyError, TypeError, IndexError):
         return True
 
 
@@ -2860,11 +3863,16 @@ def worker_ready(cfg, store):
         return 2
     codex = Path(cfg["codex_bin"])
     ready = codex.is_file() and os.access(codex, os.X_OK)
+    if backend == app_server.BACKEND:
+        try:
+            app_server.transport_module()
+        except app_server.AppServerError:
+            ready = False
     if backend in ("screen", "project-screen"):
         ready = ready and shutil.which("screen") is not None
     with store.lock():
         jobs = list(store.load()["jobs"].values())
-    idle = not any(j["status"] in (*APPROVED_STATES, "running", "unknown", "stale") for j in jobs)
+    idle = not any(j["status"] in (*APPROVED_STATES, *app_server.WAITING, "running", "unknown", "stale") for j in jobs)
     try:
         with execution_lock(store):
             pass
@@ -2873,16 +3881,24 @@ def worker_ready(cfg, store):
     print(f"WORKER_READY={'YES' if ready else 'NO'} BACKEND={backend} IDLE={'YES' if idle else 'NO'}")
     if backend == "project-screen":
         print("STATE=home-local-state PROJECT_SCREEN=automatic-anchor-preclaim")
-    if parallel_enabled(cfg):
+    if backend == app_server.BACKEND:
+        print(f"PROJECT_PARALLEL=YES CAPACITY={parallel_capacity(cfg)}")
+    elif parallel_enabled(cfg):
         print(f"PROJECT_PARALLEL=CANARY CAPACITY={parallel_capacity(cfg)} (per worker)")
     else:
         print("STATE=home-local-state XDG_STATE_HOME=ignored SCREENDIR=isolated-per-slot")
-    print("Readiness is offline only; screen creation, authentication and GUI E2E are NOT PROVEN")
+    print("Readiness is offline only; native runtime, authentication and GUI E2E are NOT PROVEN")
     return 0 if ready else 2
 
 
 def watch_poll(api, store, cfg, pool, inflight, attempted=None):
-    added = scan(api, store, cfg)
+    try:
+        added = scan(api, store, cfg)
+    except QueueError:
+        # Remote polling and new approvals may fail while an original
+        # endpoint still owns a live turn and can checkpoint its result.
+        _dispatch_parallel(api, store, cfg, pool, inflight, [], attempted)
+        raise
     worker_event(store, "poll", backend=execution_backend(cfg))
     if added and shutil.which("notify-send"):
         with store.lock():
@@ -2946,7 +3962,7 @@ def main(argv=None):
     app = sub.add_parser("approve")
     app.add_argument("number", type=int)
     app.add_argument("digest_prefix")
-    app.add_argument("--backend", choices=("exec", "screen", "project-screen"), default=None)
+    app.add_argument("--backend", choices=tuple(APPROVALS), default=None)
     rej = sub.add_parser("reject")
     rej.add_argument("number", type=int)
     gd = sub.add_parser('gui-detail', help='JSON full task, verified against local queue identity')
@@ -2955,6 +3971,11 @@ def main(argv=None):
     ga.add_argument('number', type=int)
     ga.add_argument('--digest', required=True)
     ga.add_argument('--confirmation', required=True)
+    renew = sub.add_parser('gui-reapprove-app-server', help='Local GUI reapproval for the current DEV runtime')
+    renew.add_argument('number', type=int)
+    renew.add_argument('--digest', required=True)
+    renew.add_argument('--generation', required=True)
+    renew.add_argument('--confirmation', required=True)
     operation = sub.add_parser('operator-action', help='Offline review of never-claimed blocked tasks')
     operation.add_argument('number', type=int)
     operation.add_argument('--action', dest='decision', choices=('resume', 'discard'), required=True)
@@ -3173,6 +4194,9 @@ def main(argv=None):
                 raise QueueError('GUI and running Worker runtime or registry differ; check runtime status')
         api.validate_repo()
         gui_approve(api, store, cfg, args.number, args.digest, args.confirmation)
+    elif args.action == 'gui-reapprove-app-server':
+        gui_reapprove_app_server(api, store, cfg, args.number, args.digest,
+                                 args.generation, args.confirmation)
     elif args.action == "run-screen":
         return run_one(api, store, cfg, args.number, backend="screen")
     elif args.action == "run-approved":
@@ -3202,7 +4226,7 @@ def main(argv=None):
             worker_event(store, "worker_started", backend=execution_backend(cfg))
             record_runtime(store, cfg, repo_root)
             print("WATCHING private GitHub queue (manual or locally configured preapproval)", flush=True)
-            slots = parallel_capacity(cfg) if parallel_enabled(cfg) else 1
+            slots = parallel_capacity(cfg)
             # One maintenance thread for publication reconciliation. Admission
             # counts execution slots separately and never submits above capacity.
             with ThreadPoolExecutor(max_workers=slots + 1, thread_name_prefix='g2c-q') as pool:
@@ -3227,7 +4251,17 @@ def main(argv=None):
 
 if __name__ == "__main__":
     try:
-        sys.exit(main())
+        if sys.argv[1:] == ['--app-endpoint']:
+            try:
+                app_endpoint_main()
+            except (app_server.ProtocolError, app_server.Refused) as exc:
+                print(f'APP_ENDPOINT: {exc}', file=sys.stderr, flush=True)
+                sys.exit(2)
+            except (OSError, ValueError, RuntimeError, QueueError, TypeError, KeyError) as exc:
+                print(f'APP_ENDPOINT: {type(exc).__name__}', file=sys.stderr, flush=True)
+                sys.exit(2)
+        else:
+            sys.exit(main())
     except (QueueError, runtime.RuntimeError) as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         sys.exit(2)

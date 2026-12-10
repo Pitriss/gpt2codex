@@ -24,7 +24,7 @@ fn usage() {
     eprintln!("Tmux lifecycle:\n  session start --id ID --multiplexer tmux [--remain-on-exit] --approve-start [--program-status] [--config FILE]\n  session list|status [other options] --program-status\n  session archive --id ID --multiplexer tmux --expect-session-id FULL_ID --expect-process-start-ticks TICKS --approve-archive [--config FILE]\nArchive never authorizes a new start; legacy slots without namespace provenance are refused.");
     eprintln!("Local multiplexer commands:\n  gpt2codex session probe|projects|list [--config FILE]\n  gpt2codex session prefer --id ID --multiplexer screen|tmux [--config FILE]\n  gpt2codex session status|attach --bridge|--id ID --multiplexer screen|tmux [--expect-session-id ID (attach only)] [--window N (screen attach only)] [--config FILE]\n  gpt2codex session start --bridge|--id ID [--multiplexer screen|tmux] [--task LABEL] --approve-start [--config FILE]");
     eprintln!(
-        "Usage:\n  gpt2codex screen probe [--config FILE]\n  gpt2codex screen list [--config FILE]\n  gpt2codex screen status|attach --bridge|--id PROJECT_ID [--config FILE]\n  gpt2codex screen start --bridge|--id PROJECT_ID [--task LABEL] [--anchor-only (project only)] --approve-start [--config FILE]\n  gpt2codex mcp stdio [--config /absolute/config.toml] [--allow-context-read]\n  gpt2codex codex probe\n  gpt2codex codex diagnostics --id PROJECT_ID [--limit 10] [--config FILE]\n  gpt2codex codex sessions --cwd /absolute/project/path [--limit 25] [--pages 1]\n  gpt2codex codex session --cwd /absolute/project/path --id UUID\n  gpt2codex workspace bootstrap --project-dir ABS --id ID --directory REPO_DIR --git-name NAME --git-email EMAIL [--codex-name NAME] [--config FILE]\n  gpt2codex workspace adopt --id PROJECT_ID --directory REPO_DIR [--type standard|non-git] [--dry-run] [--config FILE]\n  gpt2codex workspace upgrade --id ID --to standard [--dry-run] [--config FILE]\n  gpt2codex workspace health|ensure|sync-policy|patch-storage|queue-storage --id ID [--config FILE]\n  gpt2codex projects list [--config /absolute/config.toml]\n  gpt2codex project metadata|info|contexts|sessions|session|read|name --id PROJECT_ID [--config /absolute/config.toml]\n    project sessions: [--limit 25] [--pages 1]\n    project session: --thread UUID\n    project read: --scope global|project --file ALLOWLISTED_PATH\n    project name: --task SHORT_TASK\n\nP0 mode: read-only MCP; workspace writes and screen start/attach require explicit LOCAL CLI invocation, never exposed via MCP."
+        "Usage:\n  gpt2codex screen probe [--config FILE]\n  gpt2codex screen list [--config FILE]\n  gpt2codex screen status|attach --bridge|--id PROJECT_ID [--config FILE]\n  gpt2codex screen start --bridge|--id PROJECT_ID [--task LABEL] [--anchor-only (project only)] --approve-start [--config FILE]\n  gpt2codex mcp stdio [--config /absolute/config.toml] [--allow-context-read]\n  gpt2codex codex probe\n  gpt2codex codex diagnostics --id PROJECT_ID [--limit 10] [--config FILE]\n  gpt2codex codex sessions --cwd /absolute/project/path [--limit 25] [--pages 1]\n  gpt2codex codex session --cwd /absolute/project/path --id UUID\n  gpt2codex workspace bootstrap --project-dir ABS --id ID --directory REPO_DIR --git-name NAME --git-email EMAIL [--codex-name NAME] [--config FILE]\n  gpt2codex workspace adopt --id PROJECT_ID --directory REPO_DIR [--type standard|non-git] [--dry-run] [--config FILE]\n  gpt2codex workspace upgrade --id ID --to standard [--dry-run] [--config FILE]\n  gpt2codex workspace health|ensure|sync-policy|sync-queue|patch-storage|queue-storage --id ID [--config FILE]\n  gpt2codex projects list [--config /absolute/config.toml]\n  gpt2codex project metadata|info|contexts|sessions|session|read|name --id PROJECT_ID [--config /absolute/config.toml]\n    project sessions: [--limit 25] [--pages 1]\n    project session: --thread UUID\n    project read: --scope global|project --file ALLOWLISTED_PATH\n    project name: --task SHORT_TASK\n\nP0 mode: read-only MCP; workspace writes and screen start/attach require explicit LOCAL CLI invocation, never exposed via MCP."
     );
 }
 
@@ -350,6 +350,11 @@ fn run_workspace(action: &str, args: impl Iterator<Item = String>) -> Result<(),
             let changed = workspace::sync_policy(&config)?;
             println!("workspace_policy_sync={} project_id={id}", if changed { "updated" } else { "unchanged" });
         }
+        "sync-queue" => {
+            let changed = workspace::sync_queue(&config, &id)?;
+            println!("workspace_queue_sync={} project_id={id}", if changed { "updated" } else { "unchanged" });
+            return Ok(());
+        }
         "patch-storage" => {
             let (root, target) = workspace::patch_storage(&config, &id)?;
             println!("{}", serde_json::json!({"id": id, "root": root, "target": target}));
@@ -667,7 +672,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     }
     if group == "workspace" {
         let subcommand = args.next().ok_or("missing workspace subcommand")?;
-        if !matches!(subcommand.as_str(), "bootstrap" | "adopt" | "upgrade" | "ensure" | "health" | "sync-policy" | "patch-storage" | "queue-storage") {
+        if !matches!(subcommand.as_str(), "bootstrap" | "adopt" | "upgrade" | "ensure" | "health" | "sync-policy" | "sync-queue" | "patch-storage" | "queue-storage") {
             return Err("unknown workspace subcommand".into());
         }
         return run_workspace(&subcommand, args);

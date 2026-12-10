@@ -385,6 +385,12 @@ private Q_SLOTS:
     void queueActiveAndHistory() {
         QVERIFY(activeQueueRow(QJsonObject{{"queue_status", "pending"}}));
         QVERIFY(activeQueueRow(QJsonObject{{"queue_status", "approved-project-screen"}}));
+        QVERIFY(activeQueueRow(QJsonObject{{"queue_status", "approved-app-server"}}));
+        QVERIFY(activeQueueRow(QJsonObject{{"queue_status", "queued"}}));
+        QVERIFY(activeQueueRow(QJsonObject{{"queue_status", "blocked"}}));
+        QVERIFY(activeQueueRow(QJsonObject{{"queue_status", "unknown"}}));
+        QVERIFY(activeQueueRow(QJsonObject{{"queue_status", "waiting_limit"}}));
+        QVERIFY(activeQueueRow(QJsonObject{{"queue_status", "interrupted"}}));
         QVERIFY(activeQueueRow(QJsonObject{{"queue_status", "running"}}));
         QVERIFY(activeQueueRow(QJsonObject{{"queue_status", "running"}, {"screen_alive", false}}));
         // A legacy TUI can remain attachable after the Queue job is DONE.
@@ -394,6 +400,66 @@ private Q_SLOTS:
         QVERIFY(!activeQueueRow(QJsonObject{{"queue_status", "done"}}));
         QVERIFY(!activeQueueRow(QJsonObject{{"queue_status", "rejected"}}));
         QVERIFY(!activeQueueRow(QJsonObject{{"queue_status", "interrupted_unknown"}}));
+    }
+    void queueSchedulingShowsApprovalAndReason() {
+        QJsonObject row{{"status", "approved-app-server"}, {"queue_status", "queued"},
+                        {"queue_wait", QJsonObject{{"message", "Čeká na dokončení #90."}}}};
+        const auto queued = queueSchedulingText(row);
+        QVERIFY(queued.contains("Stav: queued"));
+        QVERIFY(queued.contains("Schválení: approved-app-server"));
+        QVERIFY(queued.contains("Čeká na dokončení #90."));
+        row["queue_status"] = "blocked";
+        row["block"] = QJsonObject{{"message", "Úlohu #90 nelze ověřit."}};
+        QVERIFY(queueSchedulingText(row).contains("Úlohu #90 nelze ověřit."));
+        for (const auto *status : {"pending", "approved-app-server", "running", "unknown", "done", "failed"}) {
+            const auto view = queueSchedulingText(QJsonObject{{"status", status}});
+            QCOMPARE(view, QStringLiteral("Stav: %1").arg(QString::fromLatin1(status)));
+        }
+    }
+    void queueRefreshUpdatesSelectedSchedulingState() {
+        QTemporaryDir fixture(fixtureTemplate()); QVERIFY(fixture.isValid());
+        const auto helper = fixture.filePath("queue.py");
+        const auto state = fixture.filePath("state.json");
+        QVERIFY(g2cmarkertest::write(helper, "print('[]')\n"));
+        QVERIFY(g2cmarkertest::write(fixture.filePath("gpt2codex-github-queue.py"), R"PY(
+import json, pathlib, sys
+row = json.loads(pathlib.Path(__file__).with_name('state.json').read_text())
+if sys.argv[1:] == ['gui-list']:
+    print(json.dumps([row]))
+elif sys.argv[1:] == ['gui-detail', '91']:
+    print(json.dumps(dict(row, task='Original approved task', remote_state='open')))
+)PY"));
+        auto publish = [&](const QString &status, const QString &display) {
+            QJsonObject row{{"number", 91}, {"project", "gpt2codex"}, {"mode", "workspace-write"},
+                            {"title", "Fixture"}, {"digest", QString(64, 'a')},
+                            {"status", status}, {"display_status", display}};
+            if (display == "queued") {
+                row["queue_wait"] = QJsonObject{{"message", "Čeká na dokončení #90."}};
+            }
+            return g2cmarkertest::write(state, QJsonDocument(row).toJson());
+        };
+        QVERIFY(publish("approved-app-server", "queued"));
+        Options options;
+        options.queueHelper = helper;
+        BackendRegistry backends;
+        QueuePage page(options, backends);
+        auto *list = page.findChild<QListWidget *>("queueTaskList"); QVERIFY(list);
+        auto *filter = page.findChild<QComboBox *>("queueTaskFilter"); QVERIFY(filter);
+        auto *detail = page.findChild<QLabel *>("queueTaskDetail"); QVERIFY(detail);
+        auto *approval = page.findChild<QCheckBox *>("queueTaskApproval"); QVERIFY(approval);
+        QTRY_COMPARE(list->count(), 1);
+        filter->setCurrentIndex(1);
+        list->setCurrentRow(0);
+        QTRY_VERIFY(detail->text().contains("Čeká na dokončení #90."));
+        QVERIFY(detail->text().contains("Schválení: approved-app-server"));
+        QVERIFY(!approval->isEnabled());
+        for (const auto *status : {"running", "done"}) {
+            QVERIFY(publish(QString::fromLatin1(status), QString::fromLatin1(status)));
+            page.refresh();
+            QTRY_VERIFY(detail->text().contains(QStringLiteral("Stav: %1").arg(QString::fromLatin1(status))));
+            QVERIFY(!detail->text().contains("Čeká na dokončení"));
+            QVERIFY(!approval->isEnabled());
+        }
     }
     void queueIssue9HistoricalAndPartialRows() {
         const auto rows = QJsonDocument::fromJson(R"json([
@@ -474,6 +540,79 @@ else: sys.exit(88)
         confirm->click();
         QTRY_VERIFY(QFileInfo::exists(base + "/approved"));
         QCOMPARE(backend.starts, 0); // Local GUI approval never launches/attaches Codex.
+    }
+    void queueAppServerReapprovalRequiresFreshConfirmation() {
+        QTemporaryDir fixture(fixtureTemplate()); QVERIFY(fixture.isValid());
+        const QString helper = fixture.filePath("queue.py");
+        auto write = [](const QString &path, const QByteArray &data) {
+            QFile file(path);
+            return file.open(QIODevice::WriteOnly) && file.write(data) == data.size();
+        };
+        QVERIFY(write(helper, "print('[]')\n"));
+        QVERIFY(write(fixture.filePath("gpt2codex-github-queue.py"), R"PY(import json, pathlib, sys, time
+args = sys.argv[1:]
+receipt = pathlib.Path(__file__).with_name('reapproved')
+row = dict(number=89, project='gpt2codex', status='approved-app-server',
+           mode='workspace-write', title='Fixture #89', digest='a'*64)
+if not receipt.exists():
+    row['block'] = dict(code='preflight_refused', message='Fixture', at=42)
+claimed = dict(row, number=90, status='running')
+if args == ['gui-list']:
+    print(json.dumps([row, claimed]))
+elif args == ['gui-detail', '89']:
+    print(json.dumps(dict(row, remote_state='open', approved_backend='app-server',
+                         reapproval_generation='b'*64 if 'block' in row else None,
+                         task='Verified task #89')))
+elif args == ['gui-detail', '90']:
+    print(json.dumps(dict(claimed, remote_state='open', approved_backend='app-server',
+                         thread_id='fixture-thread', task='Claimed task #90')))
+elif args[:2] == ['gui-reapprove-app-server', '89']:
+    assert args[2:] == ['--digest', 'a'*64, '--generation', 'b'*64, '--confirmation', 'REAPPROVE 89']
+    with receipt.open('a') as file:
+        file.write('approved\n')
+    time.sleep(0.1)
+else:
+    sys.exit(88)
+)PY"));
+        Options options;
+        options.queueHelper = helper;
+        BackendRegistry backend;
+        QueuePage page(options, backend);
+        auto *list = page.findChild<QListWidget *>("queueTaskList"); QVERIFY(list);
+        auto *action = page.findChild<QComboBox *>("queueTaskAction"); QVERIFY(action);
+        auto *approval = page.findChild<QCheckBox *>("queueTaskApproval"); QVERIFY(approval);
+        auto *confirm = page.findChild<QPushButton *>("queueTaskConfirm"); QVERIFY(confirm);
+        auto *body = page.findChild<QPlainTextEdit *>("queueTaskBody"); QVERIFY(body);
+        auto *model = qobject_cast<QStandardItemModel *>(action->model()); QVERIFY(model);
+        const int index = action->findData("reapprove-app-server");
+        QVERIFY(index >= 0);
+        auto *entry = model->item(index); QVERIFY(entry);
+        QTRY_COMPARE(list->count(), 2);
+        list->setCurrentRow(1);
+        QTRY_COMPARE(body->toPlainText(), QStringLiteral("Claimed task #90"));
+        QVERIFY(!entry->isEnabled());
+        list->setCurrentRow(0);
+        QTRY_VERIFY(entry->isEnabled());
+        action->setCurrentIndex(index);
+        QCOMPARE(action->currentText(), QStringLiteral("Znovu schválit pro aktuální runtime"));
+        QVERIFY(approval->isEnabled());
+        QVERIFY(!approval->isChecked());
+        QVERIFY(!confirm->isEnabled());
+        confirm->click();
+        const QString receipt = fixture.filePath("reapproved");
+        QVERIFY(!QFileInfo::exists(receipt));
+        approval->click();
+        QVERIFY(confirm->isEnabled());
+        confirm->click();
+        QVERIFY(!confirm->isEnabled());
+        confirm->click();
+        QTRY_VERIFY(QFileInfo::exists(receipt));
+        QTRY_VERIFY(!approval->isChecked());
+        QVERIFY(!confirm->isEnabled());
+        QVERIFY(!entry->isEnabled());
+        QFile calls(receipt);
+        QVERIFY(calls.open(QIODevice::ReadOnly));
+        QCOMPARE(calls.readAll(), QByteArray("approved\n"));
     }
     void queueProjectPermissionsEditor() {
         QTemporaryDir fixture(fixtureTemplate()); QVERIFY(fixture.isValid());
@@ -860,6 +999,34 @@ else:
         QCOMPARE(backend.arguments.last(2), (QStringList{"gui-console", "21"}));
     }
 
+    void queueConsoleCrashClient() {
+        const QString root = qEnvironmentVariable("G2C_CRASH_FIXTURE");
+        if (root.isEmpty()) { QSKIP("Run the opt-in app-server crash helper."); }
+        QCOMPARE(QDir::homePath(), QDir(root).filePath("home"));
+        Options options;
+        options.queueHelper = QDir(QStringLiteral(G2C_GUI_SOURCE_ROOT))
+            .filePath("gpt2codex_queue_screen.py");
+        options.queueConfig = QDir(root).filePath("queue-config.json");
+        options.queueRepoRoot = root;
+        const QString backend = qEnvironmentVariable("G2C_CRASH_TERMINAL");
+        const QString key = qEnvironmentVariable("G2C_CRASH_CONSOLE_KEY");
+        QVERIFY(!key.isEmpty());
+        BackendRegistry backends(nullptr, QStringLiteral("dev"));
+        QVERIFY2(backends.available(backend), "Requested terminal backend is unavailable.");
+        QueueActivityPage page(13, options, backends, backend, nullptr);
+        page.update(QJsonObject{{"number", 13}, {"backend", "app-server"},
+            {"phase", "app_server_console"}, {"queue_status", "running"},
+            {"runtime_verified", true}, {"console_key", key}});
+        page.resize(820, 560);
+        page.show();
+        auto *mode = page.findChild<QComboBox *>("queueActivityMode");
+        QVERIFY(mode);
+        mode->setCurrentIndex(1);
+        const QString exit = QDir(root).filePath(
+            QStringLiteral("gui-exit-%1").arg(QCoreApplication::applicationPid()));
+        QTRY_VERIFY_WITH_TIMEOUT(QFileInfo::exists(exit), 135000);
+    }
+
     void queueConsoleNativeDataRendering_data() {
         QTest::addColumn<QString>("backend");
         QTest::newRow("konsole") << QStringLiteral("konsole");
@@ -914,8 +1081,8 @@ wait_for('finish')
         Options options;
         options.queueHelper = script;
         QueueActivityPage page(21, options, backends, backend, nullptr);
-        page.update(QJsonObject{{"number", 21}, {"backend", "screen"}, {"phase", "turn_running"},
-            {"queue_status", "running"}, {"runtime_verified", true}, {"console_key", "synthetic"}});
+        page.update(QJsonObject{{"number", 21}, {"backend", "app-server"}, {"phase", "app_server_console"},
+            {"queue_status", "waiting_limit"}, {"runtime_verified", true}, {"console_key", "synthetic"}});
         page.resize(820, 560);
         page.show();
         auto *mode = page.findChild<QComboBox *>("queueActivityMode");

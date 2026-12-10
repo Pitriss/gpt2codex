@@ -27,8 +27,7 @@ approval requests) are rejected by terminating the child process. No task
 start, resume, shell or file-write RPCs are available.
 
 Do not infer that a saved thread is live simply because it has a status.
-The first adapter must be verified on Codex 0.163.0 and later against the
-actual version used for deployment.
+Verify the adapter's RPC methods against the Codex binary used for deployment.
 
 ## Build and run from repository root
 

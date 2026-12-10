@@ -9,8 +9,9 @@ import sys
 
 WORKER = 'gpt2codex-github-queue.py'
 SCREEN = 'gpt2codex_queue_screen.py'
+APP_SERVER = 'gpt2codex_queue_app_server.py'
 MODULES = (
-    WORKER, SCREEN, 'gpt2codex_queue_codex.py', 'gpt2codex_queue_dispatch.py',
+    WORKER, SCREEN, APP_SERVER, 'gpt2codex_queue_codex.py', 'gpt2codex_queue_dispatch.py',
     'gpt2codex_queue_documents.py', 'gpt2codex_queue_handoff.py', 'gpt2codex_queue_patches.py',
     'gpt2codex_queue_project.py', 'gpt2codex_queue_recovery.py',
     'gpt2codex_queue_rules.py', 'gpt2codex_queue_runtime.py',
@@ -50,7 +51,17 @@ def selection(cfg, mode=None):
         path = Path(raw)
         try:
             actual = path.resolve(strict=True)
-            checks = [actual / name for name in MODULES] if key == 'queue_dir' else [actual]
+            checks = [actual]
+            if key == 'queue_dir':
+                checks = [actual / name for name in MODULES]
+                # Older installed bundles have no app-server import. Continue
+                # resolving those bundles without weakening the new pairing.
+                app_file = actual / APP_SERVER
+                worker_file = actual / WORKER
+                if (mode == 'prod' and not app_file.exists()
+                        and stat.S_ISREG(worker_file.lstat().st_mode)
+                        and b'import gpt2codex_queue_app_server' not in worker_file.read_bytes()):
+                    checks.remove(app_file)
             for file in checks:
                 st = file.lstat()
                 if not stat.S_ISREG(st.st_mode) or not os.access(file, os.R_OK if key == 'queue_dir' else os.X_OK):

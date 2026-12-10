@@ -89,7 +89,7 @@ inline QString eventLabel(const QString &name) {
     static const QHash<QString, QString> labels{{"poll", "poll"}, {"approved", "approved"},
         {"claimed", "claimed"}, {"screen_started", "screen started"}, {"turn_started", "turn started"},
         {"turn_completed", "turn completed"}, {"handoff_published", "handoff published"},
-        {"failed", "FAILED"}, {"worker_started", "worker started"}, {"poll_failed", "POLL ERROR"}, {"launch_started", "Codex launch started"}, {"blocked", "blocked"}, {"unknown", "UNKNOWN — ruční ověření"}};
+        {"failed", "FAILED"}, {"worker_started", "worker started"}, {"poll_failed", "POLL ERROR"}, {"launch_started", "Codex launch started"}, {"blocked", "blocked"}, {"queued", "queued"}, {"unknown", "UNKNOWN — ruční ověření"}, {"app_waiting", "čeká na operátora"}};
     return labels.value(name);
 }
 inline QString eventLine(const QByteArray &line) {
@@ -100,7 +100,7 @@ inline QString eventLine(const QByteArray &line) {
     QString text = timeText(o.value("ts").toInteger()) + "  " + label;
     if (o.value("issue").toInt() > 0) { text += QStringLiteral(" · #%1").arg(o.value("issue").toInt()); }
     const auto backend = o.value("backend").toString();
-    if (QStringList{"exec", "screen", "project-screen"}.contains(backend)) { text += " · " + backend; }
+    if (QStringList{"exec", "screen", "project-screen", "app-server"}.contains(backend)) { text += " · " + backend; }
     const auto mode = o.value("mode").toString();
     if (mode == "read-only" || mode == "workspace-write") { text += " · " + mode; }
     return text;

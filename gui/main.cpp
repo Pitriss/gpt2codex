@@ -1260,13 +1260,34 @@ QueueScreenRows parseQueueScreenRows(const QJsonArray &values) {
     return result;
 }
 
+bool waitingQueueAppServer(const QString &status) {
+    return status == "waiting_limit" || status == "waiting_rate"
+        || status == "interrupted" || status == "waiting_report";
+}
+
 bool activeQueueRow(const QJsonObject &row) {
     // A surviving legacy screen window is not proof of an active Queue job.
     // The Queue status is authoritative for the Active/History filter.
     const auto status = row.value("queue_status").toString();
     return status == "pending" || status == "approved" || status == "approved-screen"
-        || status == "approved-project-screen" || status == "blocked"
+        || status == "approved-project-screen" || status == "approved-app-server" || status == "blocked"
+        || status == "queued"
+        || waitingQueueAppServer(status)
         || status == "running" || status == "unknown";
+}
+
+QString queueSchedulingText(const QJsonObject &row) {
+    const auto status = row.value("status").toString();
+    const auto display = row.value("queue_status").toString(row.value("display_status").toString(status));
+    QString text = QStringLiteral("Stav: %1").arg(display);
+    if ((display == "queued" || display == "blocked") && !status.isEmpty() && status != display) {
+        text += QStringLiteral(" · Schválení: %1").arg(status);
+    }
+    const auto reason = row.value(display == "queued" ? "queue_wait" : "block").toObject();
+    if (!reason.isEmpty()) {
+        text += QStringLiteral("\nDůvod: %1").arg(reason.value("message").toString());
+    }
+    return text;
 }
 
 QString queueTaskWithPatches(const QJsonObject &detail) {
@@ -1799,6 +1820,8 @@ public:
         action_->addItem(QStringLiteral("Pokračovat"), QStringLiteral("resume"));
         action_->addItem(QStringLiteral("Zahodit"), QStringLiteral("discard"));
         action_->addItem(QStringLiteral("Více informací"), QStringLiteral("info"));
+        action_->addItem(QStringLiteral("Znovu schválit pro aktuální runtime"),
+                         QStringLiteral("reapprove-app-server"));
         actions->addWidget(action_, 1);
         confirm_ = new QPushButton(QStringLiteral("OK"), right);
         confirm_->setObjectName(QStringLiteral("queueTaskConfirm"));
@@ -1828,6 +1851,8 @@ public:
                 ? QStringLiteral("Potvrzuji opakovaný pokus dosud nepřevzaté úlohy.")
                 : op == QStringLiteral("discard")
                 ? QStringLiteral("Potvrzuji zahození nepřevzaté úlohy. Pracovní soubory zůstanou.")
+                : op == QStringLiteral("reapprove-app-server")
+                ? QStringLiteral("Zkontroloval jsem celé zadání a znovu schvaluji jeho provedení v aktuálním DEV runtime.")
                 : QStringLiteral("Více informací pouze zobrazí lokální stav."));
             approval_->setChecked(false);
             updateAction();
@@ -1898,13 +1923,16 @@ public:
                             row.insert("title", title);
                             row.insert("queue_status", job.value("display_status").toString(status));
                             row.insert("mode", job.value("mode"));
+                            row.insert("status", status);
                             row.insert("block", job.value("block"));
+                            row.insert("queue_wait", job.value("queue_wait"));
                             found = true;
                         }
                         if (!found) {
                             rows.append(QJsonObject{{"key", QStringLiteral("issue:%1").arg(number)},
                                 {"number", number}, {"project", project}, {"title", title},
                                 {"mode", job.value("mode")},
+                                {"status", status}, {"queue_wait", job.value("queue_wait")},
                                 {"queue_status", job.value("display_status").toString(status)},
                                 {"block", job.value("block")}, {"attachable", false}});
                         }
@@ -1950,7 +1978,8 @@ private:
         connect(proc, &QProcess::errorOccurred, this,
             [done](QProcess::ProcessError) { done(false); });
         const auto verb = args.value(0);
-        const int timeout = verb == QStringLiteral("gui-approve") ? 240000
+        const int timeout = (verb == QStringLiteral("gui-approve")
+            || verb == QStringLiteral("gui-reapprove-app-server")) ? 240000
             : verb == QStringLiteral("gui-detail") ? 120000
             : verb == QStringLiteral("project-permissions") ? 15000
             : verb == QStringLiteral("project-rules") ? 30000 : 5000;
@@ -1975,6 +2004,7 @@ private:
     }
     void finishRefresh(const QList<QJsonObject> &rows, bool jobsOk) {
         const QSignalBlocker block(list_);
+        const auto previous = selected();
         QSet<QString> keep;
         for (const auto &row : rows) {
             const auto key = row.value("key").toString();
@@ -2004,6 +2034,13 @@ private:
         }
         busy_ = false;
         applyFilter();
+        const auto current = selected();
+        for (const auto *key : {"number", "status", "queue_status", "block", "queue_wait"}) {
+            if (previous.value(key) != current.value(key)) {
+                loadSelectedDetail();
+                break;
+            }
+        }
         hint_->setText(jobsOk ? QStringLiteral("Lokální stav Queue. Detail se ověřuje proti GitHubu při výběru.")
             : QStringLiteral("Lokální Queue list není dostupný; schvalování je vypnuto."));
         if (!screenWarnings_.isEmpty()) {
@@ -2033,13 +2070,8 @@ private:
         task_->clear();
         header_->setText(row.isEmpty() ? QStringLiteral("Vyber úlohu")
             : QStringLiteral("#%1 · %2").arg(row.value("number").toInt()).arg(row.value("title").toString()));
-        QString localStatus = row.isEmpty() ? QString() : QStringLiteral("Projekt: %1 · Stav: %2 · Režim: %3")
-            .arg(row.value("project").toString(), row.value("queue_status").toString(), row.value("mode").toString());
-        const auto block = row.value("block").toObject();
-        if (!block.isEmpty()) {
-            localStatus += QStringLiteral("\nDůvod: %1 (%2)")
-                .arg(block.value("message").toString(), block.value("code").toString());
-        }
+        const QString localStatus = row.isEmpty() ? QString() : QStringLiteral("Projekt: %1 · Režim: %2\n%3")
+            .arg(row.value("project").toString(), row.value("mode").toString(), queueSchedulingText(row));
         metadata_->setText(localStatus);
         updateAction();
         if (row.isEmpty() || row.value("number").toInt() <= 0 || !QFileInfo(queueCli()).isFile()) { return; }
@@ -2059,17 +2091,13 @@ private:
                 } else {
                     verified_ = obj;
                     header_->setText(QStringLiteral("#%1 · %2").arg(number).arg(obj.value("title").toString()));
-                    QString info = QStringLiteral("Projekt: %1 · Stav: %2 · Režim: %3\nSHA-256: %4")
-                        .arg(obj.value("project").toString(), obj.value("status").toString(),
-                             obj.value("mode").toString(), obj.value("digest").toString());
+                    QString info = QStringLiteral("Projekt: %1 · Režim: %2\n%3\nSHA-256: %4")
+                        .arg(obj.value("project").toString(), obj.value("mode").toString(),
+                             queueSchedulingText(obj), obj.value("digest").toString());
                     const QString backend = obj.value("approved_backend").toString(
                         obj.value("default_backend").toString());
                     if (!backend.isEmpty()) { info += QStringLiteral("\nBackend: %1").arg(backend); }
-                    const auto block = obj.value("block").toObject();
-                    if (!block.isEmpty()) {
-                        info += QStringLiteral("\nDůvod čekání: %1 (%2)")
-                            .arg(block.value("message").toString(), block.value("code").toString());
-                    } else if (obj.value("review_state").toString() == QStringLiteral("claimed_unverified")) {
+                    if (obj.value("status").toString() == QStringLiteral("unknown")) {
                         info += QStringLiteral("\nÚloha už byla převzata. Stav vykonávání vyžaduje ruční ověření; automatické Resume není dostupné.");
                     }
                     task_->setPlainText(queueTaskWithPatches(obj));
@@ -2088,13 +2116,25 @@ private:
         const bool open = verified_.value("remote_state").toString() == QStringLiteral("open");
         const bool pending = same && open && status == QStringLiteral("pending");
         const bool unclaimed = same && open && status == QStringLiteral("approved-project-screen");
+        const bool waiting = same && open
+            && verified_.value("approved_backend").toString() == QStringLiteral("app-server")
+            && waitingQueueAppServer(status);
         openIssue_->setEnabled(same && verified_.value("issue_url").isString());
         const bool patchReady = verified_.value("patch_block").toString().isEmpty()
             && verified_.value("document_block").toString().isEmpty();
+        const bool reapproval = same && open && patchReady
+            && status == QStringLiteral("approved-app-server")
+            && selected().value("queue_status").toString() == status
+            && verified_.value("block").isObject()
+            && selected().value("block") == verified_.value("block")
+            && !verified_.value("reapproval_generation").toString().isEmpty();
+        auto *actionModel = qobject_cast<QStandardItemModel *>(action_->model());
+        actionModel->item(action_->findData(QStringLiteral("reapprove-app-server")))->setEnabled(reapproval);
         const bool allowed = op == QStringLiteral("approve") ? pending && patchReady
             : op == QStringLiteral("reject") ? pending : op == QStringLiteral("resume")
-            ? unclaimed && patchReady && verified_.value("block").isObject()
-            : op == QStringLiteral("discard") ? unclaimed
+            ? patchReady && (waiting || (unclaimed && verified_.value("block").isObject()))
+            : op == QStringLiteral("discard") ? unclaimed || waiting
+            : op == QStringLiteral("reapprove-app-server") ? reapproval
             : op == QStringLiteral("info") ? visible : false;
         action_->setEnabled(visible);
         approval_->setEnabled(allowed && op != QStringLiteral("info"));
@@ -2108,15 +2148,10 @@ private:
         const int number = job.value("number").toInt();
         const auto action = action_->currentData().toString();
         if (action == QStringLiteral("info")) {
-            const auto block = job.value("block").toObject();
-            QString detail = QStringLiteral("Stav: %1\nProjekt: %2\nBackend: %3\n")
-                .arg(job.value("status").toString(job.value("queue_status").toString()),
+            QString detail = QStringLiteral("%1\nProjekt: %2\nBackend: %3\n")
+                .arg(queueSchedulingText(job),
                      job.value("project").toString(), job.value("approved_backend").toString("—"));
-            if (!block.isEmpty()) {
-                detail += QStringLiteral("Důvod: %1\nKód: %2\n")
-                    .arg(block.value("message").toString(), block.value("code").toString());
-            }
-            if (job.value("review_state").toString() == QStringLiteral("claimed_unverified")) {
+            if (job.value("status").toString() == QStringLiteral("unknown")) {
                 detail += QStringLiteral("Úloha mohla již vykonávat změny. Obnova původního Codex turnu není ověřená.\n");
             }
             detail += QStringLiteral("Vytvořený thread: %1\nQueue slot: %2")
@@ -2132,7 +2167,7 @@ private:
         if ((action == QStringLiteral("approve") || action == QStringLiteral("reject"))
                 && status != QStringLiteral("pending")) { return; }
         if ((action == QStringLiteral("resume") || action == QStringLiteral("discard"))
-                && status != QStringLiteral("approved-project-screen")) { return; }
+                && status != QStringLiteral("approved-project-screen") && !waitingQueueAppServer(status)) { return; }
         if ((action == QStringLiteral("reject") || action == QStringLiteral("discard"))
                 && QMessageBox::question(this, QStringLiteral("Potvrzení úlohy"),
                     QStringLiteral("Opravdu zahodit nebo zamítnout úlohu #%1? Soubory projektu zůstanou beze změny.").arg(number)) != QMessageBox::Yes) { return; }
@@ -2141,6 +2176,11 @@ private:
             args = {QStringLiteral("gui-approve"), QString::number(number),
                 QStringLiteral("--digest"), job.value("digest").toString(),
                 QStringLiteral("--confirmation"), QStringLiteral("SCHVALUJI %1").arg(number)};
+        } else if (action == QStringLiteral("reapprove-app-server")) {
+            args = {QStringLiteral("gui-reapprove-app-server"), QString::number(number),
+                QStringLiteral("--digest"), job.value("digest").toString(),
+                QStringLiteral("--generation"), job.value("reapproval_generation").toString(),
+                QStringLiteral("--confirmation"), QStringLiteral("REAPPROVE %1").arg(number)};
         } else if (action == QStringLiteral("reject")) {
             args = {QStringLiteral("reject"), QString::number(number)};
         } else if (action == QStringLiteral("resume") || action == QStringLiteral("discard")) {
@@ -2272,14 +2312,17 @@ public:
         header_->setText(QStringLiteral("#%1 · %2\nProjekt: %3")
             .arg(number_).arg(title_, project_));
         const QString phase = obj.value("phase").toString("unverified");
-        interactive_ = obj.value("backend").toString() == QStringLiteral("screen")
-            && phase == QStringLiteral("tui_starting") && obj.value("runtime_verified").toBool();
+        const auto backend = obj.value("backend").toString();
+        appTurnActive_ = obj.value("app_turn").toString() == QStringLiteral("active");
+        interactive_ = obj.value("runtime_verified").toBool()
+            && ((backend == QStringLiteral("screen") && phase == QStringLiteral("tui_starting"))
+                || (backend == QStringLiteral("app-server") && phase == QStringLiteral("app_server_console")));
         const QString key = obj.value("console_key").toString();
         const bool screenReady = obj.value("runtime_verified").toBool()
             && (interactive_ || phase == QStringLiteral("issue_accepted")
                 || phase == QStringLiteral("exec_starting") || phase == QStringLiteral("turn_running"));
         const bool ready = screenReady || key.endsWith(QStringLiteral(":exec"));
-        if (key != consoleKey_ || (ready && !targetReady_)) {
+        if (key != consoleKey_ || ready != targetReady_) {
             closeConsole();
             consoleKey_ = key;
             targetReady_ = ready;
@@ -2293,13 +2336,27 @@ public:
             {QStringLiteral("exec_output"), QStringLiteral("Dostupný místní výstup exec")},
             {QStringLiteral("turn_running"), QStringLiteral("Codex zpracovává úlohu")},
             {QStringLiteral("turn_finished"), QStringLiteral("Zpracování skončilo")},
+            {QStringLiteral("app_server_console"), QStringLiteral("Nativní interaktivní konzole Codex")},
+            {QStringLiteral("app_server_endpoint_unavailable"), QStringLiteral("Endpoint nedostupný")},
+            {QStringLiteral("app_server_identity_unverified"), QStringLiteral("Identita endpointu neověřena")},
             {QStringLiteral("unverified"), QStringLiteral("Stav nelze ověřit")},
         };
-        const QString runtime = obj.value("runtime_verified").toBool()
-            ? QStringLiteral("Ověřeno okno / screen server; proces Codexu se samostatně neověřuje")
-            : QStringLiteral("Runtime neověřen; stav Queue sám o sobě nedokazuje běh Codexu");
+        QString phaseName = phaseNames.value(phase, phase);
+        if (phase == QStringLiteral("app_server_console")) {
+            if (appTurnActive_) {
+                phaseName = terminal_ ? QStringLiteral("Turn běží")
+                                     : QStringLiteral("Turn běží · Console odpojena");
+            } else if (obj.value("app_turn").toString() == QStringLiteral("terminal")) {
+                phaseName = QStringLiteral("Turn skončil");
+            }
+        }
+        const QString runtime = !obj.value("runtime_verified").toBool()
+            ? QStringLiteral("Runtime neověřen; stav Queue sám o sobě nedokazuje běh Codexu")
+            : backend == QStringLiteral("app-server")
+                ? QStringLiteral("Ověřena identita místního socketu a procesů")
+                : QStringLiteral("Ověřeno okno / screen server; proces Codexu se samostatně neověřuje");
         state_->setText(QStringLiteral("Queue: %1 · Backend: %2 · Fáze: %3\n%4 · Turn: %5/%6")
-            .arg(obj.value("queue_status").toString(), obj.value("backend").toString(), phaseNames.value(phase, phase), runtime)
+            .arg(obj.value("queue_status").toString(), obj.value("backend").toString(), phaseName, runtime)
             .arg(obj.value("turns_completed").toInt()).arg(obj.value("turns_started").toInt()));
         QStringList entries;
         for (const QJsonValue &value : obj.value("events").toArray()) {
@@ -2346,7 +2403,9 @@ private Q_SLOTS:
         auto *finished = terminal_;
         terminal_ = nullptr;
         if (finished) { finished->deleteLater(); }
-        consoleHint_->setText(QStringLiteral("Připojení ke konzoli skončilo. Přepnutím na Text log zůstane výpis dostupný."));
+        consoleHint_->setText(appTurnActive_
+            ? QStringLiteral("Console se odpojila. Poslední ověřený stav uvádí běžící turn. Přepnutím pohledu se znovu připojíš.")
+            : QStringLiteral("Připojení ke konzoli skončilo. Přepnutím na Text log zůstane výpis dostupný."));
         consoleHint_->show();
     }
 
@@ -2404,7 +2463,7 @@ private:
     QStackedWidget *views_ = nullptr;
     QWidget *consolePage_ = nullptr, *terminal_ = nullptr;
     QVBoxLayout *consoleLayout_ = nullptr;
-    bool interactive_ = false, targetReady_ = false;
+    bool interactive_ = false, targetReady_ = false, appTurnActive_ = false;
 };
 
 QString queueRuntimeLabel(const QJsonObject &data) {
@@ -2779,11 +2838,14 @@ private:
             const QJsonObject obj = value.toObject();
             const int number = obj.value("number").toInt(-1);
             const QString project = obj.value("project").toString();
+            const auto status = obj.value("queue_status").toString();
+            const auto backend = obj.value("backend").toString();
+            const bool show = status == "running"
+                || (backend == "screen" && status == "done")
+                || (backend == "app-server" && (waitingQueueAppServer(status)
+                    || status == "done" || status == "failed" || status == "unknown"));
             if (number <= 0 || !QRegularExpression(QStringLiteral("^[a-zA-Z0-9_-]{1,64}$"))
-                    .match(project).hasMatch() || (obj.value("queue_status").toString() != QStringLiteral("running")
-                    && !(obj.value("queue_status").toString() == QStringLiteral("done")
-                         && obj.value("backend").toString() == QStringLiteral("screen")))
-                || visible.contains(number)) { return; }
+                    .match(project).hasMatch() || !show || visible.contains(number)) { return; }
             visible.insert(number);
             rows.append(obj);
         }

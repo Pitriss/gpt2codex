@@ -100,6 +100,47 @@ def identity(slot):
     return saved
 
 
+def legacy_slot_process_present(name):
+    """Look for the exact old server/runner without querying screen sockets."""
+    runner = name.encode()
+    session = b'g2c' + runner
+    for proc in Path('/proc').iterdir():
+        if not proc.name.isdecimal():
+            continue
+        try:
+            comm = (proc / 'comm').read_bytes().strip()
+            screen = comm.lower() == b'screen'
+            if not screen and not comm.startswith(b'python'):
+                continue
+            # A setgid screen can have a root-owned procfs directory.
+            uid = re.search(rb'^Uid:[ \t]+([0-9]+)\b', (proc / 'status').read_bytes(), re.MULTILINE)
+            if uid is None:
+                raise RuntimeError('Cannot verify legacy screen process owner')
+            if int(uid[1]) != os.getuid():
+                continue
+            with (proc / 'cmdline').open('rb') as stream:
+                cmdline = stream.read(1024 * 1024 + 1)
+            if len(cmdline) > 1024 * 1024:
+                raise RuntimeError('Cannot verify legacy screen process arguments')
+        except (FileNotFoundError, ProcessLookupError):
+            # A missing procfs entry is only conclusive when the PID is gone.
+            try:
+                proc.lstat()
+            except FileNotFoundError:
+                continue
+            raise
+        argv = cmdline.split(b'\0')
+        if screen:
+            # Screen can present its invocation as a single process title.
+            if any(arg == session or arg == proc.name.encode() + b'.' + session
+                   for arg in (*argv[0].split(), *argv[1:])):
+                return True
+        elif (argv[-3:-1] == [b'runner', runner]
+              and any(arg.rsplit(b'/', 1)[-1] == b'gpt2codex_queue_screen.py' for arg in argv[:-3])):
+            return True
+    return False
+
+
 def require_chatgpt(codex, env):
     # Metadata-only CLI check; never read or copy auth/config files. No login/logout.
     proc = subprocess.run([codex, 'login', 'status'], env=env, capture_output=True, timeout=15)
@@ -462,6 +503,12 @@ def runner(slot):
                 proc = subprocess.Popen(args, stdin=prompt, stdout=subprocess.PIPE, stderr=err,
                                         cwd=spec['cwd'], env=env, start_new_session=True, **pinned)
             with proc.stdout, mirror_stderr(slot / 'exec.stderr'):
+                from gpt2codex_queue_app_server import endpoint_generation
+
+                try:
+                    process = endpoint_generation(proc.pid)
+                except (OSError, RuntimeError, ValueError, IndexError):
+                    process = None
                 write(slot / 'phase.json', events.metadata('exec_starting'))
                 # Alarm bounds the whole pipe stream, including a hung/oversized event.
                 def timeout(signum, frame):
@@ -485,7 +532,8 @@ def runner(slot):
                     if events.thread_id and not spec.get('_thread_recorded'):
                         record_thread(spec, slot, events.thread_id)
                         spec['_thread_recorded'] = True
-                    write(slot / 'phase.json', events.metadata('turn_running'))
+                    write(slot / 'phase.json', {**events.metadata('turn_running'),
+                                               'process': process, 'failed': events.failed})
                 rc = proc.wait(timeout=10)
                 signal.alarm(0)
         if not events.success(rc):
