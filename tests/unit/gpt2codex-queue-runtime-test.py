@@ -119,17 +119,30 @@ class Fixture(unittest.TestCase):
 
     def variant(self, mode):
         bundle = self.root / mode
-        bundle.mkdir()
-        code = bundle / 'helpers'
-        code.mkdir()
+        code = bundle / 'share/gpt2codex'
+        code.mkdir(parents=True)
         for file in runtime.MODULES:
             (code / file).write_text('# fixture\n')
         bridge = bundle / 'bridge'
         gui = bundle / 'gui'
         for file in (bridge, gui):
-            file.write_text('#!/bin/sh\nexit 0\n')
+            file.write_text('#!/bin/sh\nprintf "gpt2codex-runtime-ui-1\\n"\n')
             file.chmod(0o700)
-        return {'bridge_cli': str(bridge), 'queue_dir': str(code), 'gui': str(gui)}
+        paths = {'bridge_cli': str(bridge), 'queue_dir': str(code), 'gui': str(gui)}
+        if mode == 'prod':
+            for name in ('share/applications/gpt2codex.desktop', 'share/gpt2codex/backends.json',
+                         'bin/gpt2codex-open',
+                         *(f'lib/fixture/gpt2codex/backends/libgpt2codex-backend-{b}.so' for b in runtime.BACKENDS)):
+                file = bundle / name
+                file.parent.mkdir(parents=True, exist_ok=True)
+                file.write_text('fixture\n')
+                file.chmod(0o700)
+            self.seal(paths)
+        return paths
+
+    def seal(self, paths, revision='a' * 64):
+        manifest = runtime.production_manifest(runtime.production_files(paths), revision, '1.2.3')
+        (Path(paths['queue_dir']) / runtime.MANIFEST).write_bytes(runtime.manifest_bytes(manifest))
 
 
 class RuntimeTests(Fixture):
@@ -172,6 +185,71 @@ class RuntimeTests(Fixture):
         helper.symlink_to(Path(self.cfg['runtime_paths']['prod']['queue_dir']) / runtime.SCREEN)
         with self.assertRaisesRegex(runtime.RuntimeError, 'DEV runtime missing'):
             runtime.selection(self.cfg, 'dev')
+
+    def test_partial_prod_and_upgrade_rollback_generation(self):
+        self.configure()
+        paths = self.cfg['runtime_paths']['prod']
+        directory = Path(paths['queue_dir'])
+        helper = directory / runtime.APP_SERVER
+        original = helper.read_bytes()
+        manifest = directory / runtime.MANIFEST
+        old_manifest = manifest.read_bytes()
+        old = runtime.selection(self.cfg)
+        helper.unlink()
+        with self.assertRaisesRegex(runtime.RuntimeError, 'PROD runtime missing.*app_server'):
+            runtime.selection(self.cfg)
+        helper.write_bytes(b'# upgraded\n')
+        with self.assertRaisesRegex(runtime.RuntimeError, 'PROD generation mismatch.*app_server'):
+            runtime.selection(self.cfg)
+        self.seal(paths, 'b' * 64)
+        self.assertNotEqual(runtime.selection(self.cfg)['generation'], old['generation'])
+        helper.write_bytes(original)
+        manifest.write_bytes(old_manifest)
+        self.assertEqual(runtime.selection(self.cfg), old)
+        manifest.unlink()
+        with self.assertRaisesRegex(runtime.RuntimeError, 'missing its runtime manifest'):
+            runtime.selection(self.cfg)
+        self.assertEqual(runtime.selection(self.cfg, 'dev')['mode'], 'dev')
+
+    def test_managed_gui_launch_binds_generation_and_arguments(self):
+        self.configure()
+        self.cfg['runtime_mode'] = 'dev'
+        self.write_config()
+        selected = runtime.selection(self.cfg)
+        argv = [runtime.__file__, '--config', str(self.config), '--expect-generation',
+                selected['generation'], 'gui', '--queue-only']
+        with mock.patch.object(sys, 'argv', argv), mock.patch.object(os, 'execve') as execute:
+            runtime.main()
+            binary, args, env = execute.call_args.args
+            self.assertEqual(binary, selected['gui'])
+            self.assertEqual(args, runtime.gui_argv(selected, self.config, self.workspace, ['--queue-only']))
+            self.assertEqual(json.loads(env['G2C_GUI_RUNTIME']), {**selected, 'managed': True})
+        Path(selected['gui']).write_text('#!/bin/sh\nexit 0\n')
+        with mock.patch.object(sys, 'argv', argv), mock.patch.object(os, 'execve') as execute:
+            with contextlib.redirect_stderr(io.StringIO()) as errors, self.assertRaises(SystemExit):
+                runtime.main()
+            self.assertIn('generation changed', errors.getvalue())
+            execute.assert_not_called()
+        with self.assertRaisesRegex(runtime.RuntimeError, 'DEV GUI cannot show'):
+            runtime.verify_gui_ui(runtime.selection(self.cfg))
+
+    def test_switch_refuses_live_app_server_even_after_job_finishes(self):
+        revision = self.configure()
+        store = self.store()
+        with mock.patch.object(queue, 'service_command', return_value=123) as systemd, \
+                mock.patch.object(queue, 'service_runtime', return_value={'launcher': True}):
+            lock = store.state_dir / 'project-gpt2codex.app-server.lock'
+            with queue._queue_file_lock(lock, queue.fcntl.LOCK_EX, 'fixture'):
+                with self.assertRaisesRegex(queue.QueueError, 'Live app-server session'):
+                    queue.switch_runtime(self.config, store, 'dev', revision)
+            systemd.assert_called_once_with('show')
+            systemd.reset_mock()
+            store.save({'version': 1, 'jobs': {'1': {'status': 'done', 'backend': queue.app_server.BACKEND,
+                          'app_console': {'server': {'pid': 321, 'ticks': 12, 'boot': 'fixture'}}}}})
+            with mock.patch.object(queue.app_server, 'process_matches', return_value=True):
+                with self.assertRaisesRegex(queue.QueueError, 'live or unverified app-server'):
+                    queue.switch_runtime(self.config, store, 'dev', revision)
+            systemd.assert_called_once_with('show')
 
     def switched(self, revision, jobs=None, fail=False, target='dev'):
         store = self.store()
@@ -296,6 +374,7 @@ class RuntimeTests(Fixture):
         selected = runtime.selection(self.cfg)
         with mock.patch.object(queue, 'service_command', return_value=123) as systemd, \
                 mock.patch.object(queue, 'service_runtime', return_value={'launcher': True, 'runtime': selected}), \
+                mock.patch.object(runtime, 'verify_gui_ui'), \
                 mock.patch.object(queue.subprocess, 'run', return_value=mock.Mock(returncode=0, stdout='control-group')):
             with self.assertRaisesRegex(queue.QueueError, 'KillMode=process'):
                 queue.switch_runtime(self.config, store, 'dev', revision)
@@ -379,6 +458,7 @@ class RuntimeTests(Fixture):
 
     def test_rebuilt_runtime_invalidates_approval(self):
         self.configure()
+        self.cfg['runtime_mode'] = 'dev'
         cfg = queue.bind_runtime(self.cfg, require_local=False)
         job = {}
         queue.bind_approval(cfg, job)

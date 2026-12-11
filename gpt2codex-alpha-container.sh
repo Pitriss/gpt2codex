@@ -99,6 +99,7 @@ elif [ "$mode" = smoke ]; then
     test -z "$(dpkg --audit)"
     printf 'ALPHA_SMOKE_STEP=self-test\n'
     python3 /src/gpt2codex-alpha.py self-test --cli /usr/bin/gpt2codex --gui /usr/bin/gpt2codex-gui
+    QT_QPA_PLATFORM=offscreen QT_QPA_PLATFORMTHEME=generic /usr/bin/gpt2codex-open gui --self-test
     printf 'ALPHA_SMOKE_STEP=backends\n'
     QT_QPA_PLATFORM=offscreen QT_QPA_PLATFORMTHEME=generic /usr/bin/gpt2codex-gui --backend-probe > /out/backend-probe.txt
     grep -q 'konsole=1 qtermwidget=1' /out/backend-probe.txt

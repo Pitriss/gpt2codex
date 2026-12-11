@@ -12,6 +12,7 @@ import socket
 import subprocess
 import tarfile
 import tempfile
+import gpt2codex_queue_runtime as runtime
 
 ROOT = Path(__file__).resolve().parent
 VERSION = re.match(r'^gpt2codex \(([0-9]+(?:\.[0-9]+){2})\) ', (ROOT / 'debian/changelog').read_text()).group(1)
@@ -102,6 +103,21 @@ def audit():
     return {'files': manifest, 'findings': findings, 'scan_scope': 'explicit candidate files only; heuristic scan is not a proof of absence'}
 
 
+def source_revision():
+    files = audit()['files']
+    return hashlib.sha256(runtime.manifest_bytes(files)).hexdigest()
+
+
+def package_paths(root):
+    return {key: str(root / path.lstrip('/')) for key, path in runtime.PROD.items()}
+
+
+def seal_runtime(root):
+    paths = package_paths(root)
+    manifest = runtime.production_manifest(runtime.production_files(paths), source_revision(), VERSION)
+    (Path(paths['queue_dir']) / runtime.MANIFEST).write_bytes(runtime.manifest_bytes(manifest))
+
+
 def isolated_env(base):
     for name in ['home', 'config/chatgpt2codex/projects', 'state', 'runtime', 'screens', 'repos/bridge']:
         (base / name).mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -176,6 +192,12 @@ def inspect_deb(deb, expected_arch):
     with tempfile.TemporaryDirectory(prefix='alpha-inspect-', dir=temp_parent) as temp:
         run(['dpkg-deb', '-x', deb, temp])
         unpacked = Path(temp)
+        paths = package_paths(unpacked)
+        selected = runtime.selection({'runtime_paths': {'prod': paths}}, 'prod')
+        assert selected['package_version'] == VERSION, 'runtime package version differs'
+        assert selected['source_revision'] == source_revision(), 'runtime source revision differs'
+        desktop = unpacked / 'usr/share/applications/gpt2codex.desktop'
+        assert 'Exec=/usr/bin/gpt2codex-open --desktop gui' in desktop.read_text().splitlines()
         modules = sorted(unpacked.glob('usr/lib/*/gpt2codex/backends/*.so'))
         assert len(modules) == 2 and {p.name for p in modules} == {'libgpt2codex-backend-konsole.so','libgpt2codex-backend-qtermwidget.so'}
         assert json.loads((unpacked/'usr/share/gpt2codex/backends.json').read_text()) == {'konsole':True, 'qtermwidget':True}
@@ -311,6 +333,7 @@ def main():
     a = sub.add_parser('self-test'); a.add_argument('--cli', required=True); a.add_argument('--gui', required=True)
     a = sub.add_parser('licenses'); a.add_argument('--destination', required=True)
     a = sub.add_parser('inspect'); a.add_argument('--deb', type=Path, required=True); a.add_argument('--arch', choices=['amd64','arm64','armhf'], required=True)
+    a = sub.add_parser('seal-runtime'); a.add_argument('--root', type=Path, required=True)
     a = sub.add_parser('sentinel'); a.add_argument('--directory',type=Path,required=True); a.add_argument('--create',action='store_true')
     a = sub.add_parser('release-index'); a.add_argument('--artifacts',type=Path,required=True); a.add_argument('--destination',type=Path,required=True)
     a = sub.add_parser('build-local'); a.add_argument('--allow-unmanaged-rust-toolchain',action='store_true',help='Local diagnostic build with actual Rust on PATH; skip dpkg build-dependency registration check, NOT runtime dependencies. CI never uses this.')
@@ -333,6 +356,7 @@ def main():
     elif args.command == 'self-test': self_test(args.cli, args.gui)
     elif args.command == 'licenses': licenses(args.destination)
     elif args.command == 'inspect': inspect_deb(args.deb, args.arch)
+    elif args.command == 'seal-runtime': seal_runtime(args.root)
     elif args.command == 'sentinel': sentinel(args.directory,args.create)
     elif args.command == 'release-index': release_index(args.artifacts,args.destination)
     elif args.command == 'build-local': local_build(args.allow_unmanaged_rust_toolchain)

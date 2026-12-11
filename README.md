@@ -5,7 +5,7 @@ persistent Codex terminals. GNU screen is the default multiplexer; tmux is an
 optional per-project preference. Konsole KPart and QTermWidget are independent
 terminal backends. Codex is supplied separately by the operator.
 
-The Debian package release target is **0.1.6** (tag `v0.1.6`).
+The Debian package release candidate is **0.1.7** (tag `v0.1.7`).
 A pushed stable tag starts isolated Debian package builds and release tests.
 Publication happens only after mandatory checks and the configured
 GitHub environment and RELEASE_PUBLISH_ENABLED gate. Debian 13 amd64 is
@@ -50,35 +50,39 @@ establish native ARM hardware or Devuan compatibility.
 
 See the [Queue guide](gpt2codex-github-queue-README.md) for setup and limits.
 
-### Final v0.1.6 release checks
+### Build and verify the PROD candidate
 
-Run from the checkout on the Debian build host. The screen test uses only an
-owned synthetic fixture. Check that the fixture ran without skips.
+Run the staged Debian build on Debian 13. It uses Cargo.lock, builds the
+bridge and both Qt backends, runs the test suites, and inspects the package.
+The build hashes the allowlisted source and seals the packaged bridge, GUI,
+Qt backends, Queue Python files and desktop launcher after stripping ELF files.
+The synthetic supervisor smoke command requires a checkout build. Its
+development fixtures use the checkout's managed scratch path.
 
 ```sh
-G2C_QUEUE_SCREEN_FIXTURE=1 TMPDIR="$PWD/.tmp" python3 -B tests/unit/gpt2codex-queue-screen-test.py EventTests.test_real_screen_inventory_and_detach
-dpkg-checkbuilddeps && G2C_MARKER_FIXTURE_BASE=/tmp python3 -B gpt2codex-alpha.py build-local
+dpkg-checkbuilddeps && python3 -B gpt2codex-alpha.py build-local
+python3 -B gpt2codex-alpha.py inspect --deb PATH_TO_CANDIDATE.deb --arch amd64
 ```
 
 If only Debian's Cargo and Rust package registration is missing and a working
 Rust toolchain is already installed, use the existing diagnostic build mode:
 
 ```sh
-G2C_MARKER_FIXTURE_BASE=/tmp python3 -B gpt2codex-alpha.py build-local --allow-unmanaged-rust-toolchain
+python3 -B gpt2codex-alpha.py build-local --allow-unmanaged-rust-toolchain
 ```
 
-Review the staged diff and include the source files for the runtime, documents,
-Qt scrollback, service example and runtime tests. After the approved commit on
-`main`, the operator starts the existing tag workflow:
+For an approved source revision the operator starts the stable tag workflow.
 
 ```sh
-git tag -a v0.1.6 -m "gpt2codex v0.1.6"
-git push --atomic origin main refs/tags/v0.1.6
+git tag -a v0.1.7 -m "gpt2codex v0.1.7"
+git push --atomic origin main refs/tags/v0.1.7
 ```
 
-The workflow publishes only with `RELEASE_PUBLISH_ENABLED=true`, approval in
-`stable-release`, and the required Debian amd64 build and install receipt.
-For activation and rollback see the [Queue guide](gpt2codex-github-queue-README.md#aktivace-prod-a-návrat-na-dev).
+CI builds with the pinned Debian image and snapshot, checks the package source
+revision against the tag checkout and exercises the installed launcher in
+Debian. Publication requires `RELEASE_PUBLISH_ENABLED=true`, approval in
+`stable-release`, and the validated Debian amd64 package and installation
+receipt. See the [Queue activation and rollback guide](gpt2codex-github-queue-README.md#aktivace-prod-a-návrat).
 
 ## Safety and current limits
 
@@ -123,10 +127,13 @@ not live local configuration. Projects/workspace setup is a separate explicit
 local CLI operation. Start with `gpt2codex --help`; the package does not run
 setup, install Codex or create projects automatically.
 
-The GUI executable is `gpt2codex-gui`. `screen` and `git` are required by the
-package; `tmux` is suggested. Konsole's runtime plugin and SVG/theme support
+Open **gpt2codex** from the application menu or run `gpt2codex-open`. The
+launcher opens the selected PROD or DEV bundle. The GUI identifies its
+generation and shows the selected and running Worker generations separately.
+`screen` and `git` are required by the package. `tmux` is suggested.
+Konsole's runtime plugin and SVG/theme support
 are recommended. Without Konsole's KPart the packaged QTermWidget backend
-remains available. Read-only `--backend-probe` reports actual usability.
+remains available. `gpt2codex-open gui --backend-probe` reports actual usability.
 
 ## Contributing
 

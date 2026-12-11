@@ -3961,13 +3961,65 @@ def wait_runtime(store, path, selected):
     raise QueueError('Worker startup could not be verified; check its journal')
 
 
+def app_process_may_be_live(record):
+    if not isinstance(record, dict) or type(record.get('pid')) is not int or record['pid'] <= 0:
+        return True
+    if type(record.get('ticks')) is not int or not isinstance(record.get('boot'), str):
+        return True
+    pid = record['pid']
+    if app_server.process_matches(record):
+        return True
+    try:
+        # A generation change proves this is a different process only
+        # within the namespace where the endpoint was registered.
+        if 'pid_namespace' in record and record['pid_namespace'] != app_server.inode(Path('/proc/self/ns/pid').stat()):
+            return True
+    except OSError:
+        return True
+    try:
+        current = app_server.generation(pid)
+    except FileNotFoundError:
+        try:
+            Path(f'/proc/{pid}').lstat()
+        except FileNotFoundError:
+            return False
+        except OSError:
+            pass
+        return True
+    except (OSError, RuntimeError, ValueError, IndexError):
+        return True
+    return (current['boot'], current['ticks']) == (record['boot'], record['ticks'])
+
+
+def guard_runtime_switch(store, cfg, leases):
+    with store.lock():
+        jobs = list(store.load()['jobs'].values())
+        if any(job['status'] in APPROVED_STATES or unresolved_claim(job)
+               or legacy_resume_pending(store, job) for job in jobs):
+            raise QueueError('Queue has an approved job or unresolved claim')
+        app_jobs = [job for job in jobs if job.get('backend') == app_server.BACKEND]
+        projects = set(cfg['project_roots']) | {job['project'] for job in app_jobs if 'project' in job}
+        for project in sorted(projects):
+            if not re.fullmatch(r'[A-Za-z0-9_-]{1,64}', project):
+                raise QueueError('Invalid app-server project identity; runtime switch refused')
+            leases.enter_context(_queue_file_lock(
+                store.state_dir / f'project-{project}.app-server.lock', fcntl.LOCK_EX,
+                f'Live app-server session for {project}; close it before switching runtime'))
+        for job in app_jobs:
+            record = job.get('app_console')
+            if record is not None and (not isinstance(record, dict) or app_process_may_be_live(record.get('server'))
+                                       or ('endpoint' in record and app_process_may_be_live(record['endpoint']))):
+                raise QueueError('A live or unverified app-server session prevents the runtime switch')
+
+
 def switch_runtime(path, store, mode, revision):
-    with execution_lock(store), policy_lease(path, exclusive=True) as directory:
+    with execution_lock(store), policy_lease(path, exclusive=True) as directory, contextlib.ExitStack() as leases:
         raw, before = config_snapshot(path)
         if hashlib.sha256(raw).hexdigest() != revision:
             raise PermissionConflict('Queue configuration changed; refresh runtime status')
         cfg = decode_config(raw)
         selected = runtime.selection(cfg, mode)
+        runtime.verify_gui_ui(selected)
         try:
             old = runtime.selection(cfg)
         except runtime.RuntimeError:
@@ -3976,11 +4028,7 @@ def switch_runtime(path, store, mode, revision):
         active = service_runtime(store, path, pid)
         if not active or not active['launcher']:
             raise QueueError('Migrate the existing Queue service to the stable launcher first')
-        with store.lock():
-            if any(job['status'] in APPROVED_STATES or unresolved_claim(job)
-                   or legacy_resume_pending(store, job)
-                   for job in store.load()['jobs'].values()):
-                raise QueueError('Queue has an approved job or unresolved claim')
+        guard_runtime_switch(store, cfg, leases)
         previous = active['runtime']
         if previous == selected and old == selected:
             return

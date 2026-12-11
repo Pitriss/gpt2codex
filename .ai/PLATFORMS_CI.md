@@ -2,11 +2,13 @@
 
 ## Current stable release target
 
-Package version target `0.1.6`, tag `v0.1.6`; workflow `.github/workflows/release.yml`.
+Package version target `0.1.7`, tag `v0.1.7`; workflow `.github/workflows/release.yml`.
 Publication remains operator-controlled: `RELEASE_PUBLISH_ENABLED=true` and
 GitHub environment `stable-release` are required for the publish job.
 Tag pushes run mandatory Rust/Qt tests, build and Debian 13 install/remove
-verification before automatic publication. A normal branch push does not
+verification before automatic publication. The release gate checks the sealed
+PROD payload against the tag checkout and the packaged launcher in Debian.
+A normal branch push does not
 run the release workflow. Manual dispatch is diagnostic, never publishing.
 Existing Debian amd64 acceptance gates and experimental ARM builds remain.
 The independent ARMHF follow-up requires validated arm64 evidence from the

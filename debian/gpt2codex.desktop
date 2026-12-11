@@ -1,8 +1,8 @@
 [Desktop Entry]
 Type=Application
 Name=gpt2codex
-Comment=View registered persistent Codex terminal sessions
-Exec=/usr/bin/python3 -E -s -B /usr/share/gpt2codex/gpt2codex_queue_runtime.py gui
+Comment=Open the selected gpt2codex runtime
+Exec=/usr/bin/gpt2codex-open --desktop gui
 Icon=utilities-terminal
 Terminal=false
 Categories=Development;Utility;

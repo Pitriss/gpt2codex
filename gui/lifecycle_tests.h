@@ -81,21 +81,36 @@ class GuiLifecycleTests final : public QObject {
     }
 private Q_SLOTS:
     void queueRuntimeAndArtifactPresentation() {
-        const QJsonObject prod{{"mode", "prod"}, {"bridge_cli", "/fixture/bridge"},
+        const QJsonObject prod{{"mode", "prod"}, {"generation", "prod-generation"}, {"bridge_cli", "/fixture/bridge"},
             {"queue_dir", "/fixture/python"}, {"gui", "/fixture/gui"}};
-        const QJsonObject dev{{"mode", "dev"}};
-        QJsonObject state{{"selected", "dev"}, {"running", QJsonObject{{"runtime", prod}, {"launcher", true}}},
+        const QJsonObject dev{{"mode", "dev"}, {"generation", "abcd0123456789"}};
+        QJsonObject state{{"selected", "dev"}, {"revision", "config-revision"},
+            {"running", QJsonObject{{"runtime", prod}, {"launcher", true}}},
             {"available", QJsonObject{{"prod", prod}, {"dev", dev}}}};
         const QString label = queueRuntimeLabel(state);
-        QVERIFY(label.contains(QStringLiteral("Běží PROD · zvoleno DEV")));
-        QVERIFY(label.contains(QStringLiteral("/fixture/python")));
+        QVERIFY(label.contains(QStringLiteral("Vybráno DEV abcd01234567 · Worker PROD prod-generat")));
+        QVERIFY(label.contains(QStringLiteral("Worker používá jiný runtime")));
         QVERIFY(queueRuntimeSwitchAvailable(state, "dev"));
+        Options restart;
+        restart.queueOnly = true;
+        restart.queueConfig = "/fixture/queue.json";
+        restart.queueRepoRoot = "/fixture/workspace";
+        const auto args = queueRuntimeReopenArgs(restart, "/fixture/launcher", state, "dev");
+        QCOMPARE(args, (QStringList{"-E", "-s", "-B", "/fixture/launcher", "--config", "/fixture/queue.json",
+            "--repo-root", "/fixture/workspace", "--expect-generation", "abcd0123456789", "--desktop", "gui", "--queue-only"}));
+        QVERIFY(queueRuntimeReopenArgs(restart, "/fixture/launcher", state, "prod").isEmpty());
         state.insert("available", QJsonObject{{"prod", prod}, {"dev", QJsonObject{{"error", "missing build"}}}});
         QVERIFY(!queueRuntimeSwitchAvailable(state, "dev"));
         state.insert("selected", "prod");
         QVERIFY(!queueRuntimeSwitchAvailable(state, "prod"));
 
-        MainWindow gui(Options{});
+        Options options;
+        options.queueOnly = true;
+        options.runtimeMode = "dev";
+        options.runtimeGeneration = "abcd0123456789";
+        MainWindow gui(options);
+        QCOMPARE(gui.windowTitle(), QStringLiteral("gpt2codex [DEV]"));
+        QCOMPARE(gui.findChild<QLabel *>("guiRuntimeIdentity")->text(), QStringLiteral("GUI DEV · abcd01234567"));
         QVERIFY(gui.findChild<QLabel *>("queueRuntimeStatus"));
         auto *devButton = gui.findChild<QPushButton *>("devRuntimeButton");
         QVERIFY(devButton && !devButton->isEnabled());

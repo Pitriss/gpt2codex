@@ -87,6 +87,7 @@
 #include <utility>
 #include <vector>
 #include <signal.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 #include "project_tab_presentation.h"
@@ -115,6 +116,10 @@ struct Options {
     QString queueRepoRoot;    // Mutable worker checkout, never the installed script directory.
     QString queueRootError;
     QString runtimeMode;
+    QString runtimeGeneration;
+    QString runtimeSourceRevision;
+    QString runtimeLauncher;
+    QString runtimeBackendDir;
     bool queueOnly = false;
     bool selfTest = false;
     bool themeProbe = false;
@@ -212,6 +217,7 @@ bool queueAllowedProjects(const QString &path, QSet<QString> &ids, QString &erro
 // A configured variant must match this running GUI and all helper arguments.
 bool enforceQueueRuntime(Options &options, bool guardOnly, QString &error,
                          const QString &registryDefault = defaultBridgeConfig()) {
+    error.clear();
     if (options.queueConfig.isEmpty() && options.runtimeMode.isEmpty()) { return true; }
     QFile config(options.queueConfig);
     if (!config.open(QIODevice::ReadOnly) || config.size() > 65536) {
@@ -234,19 +240,25 @@ bool enforceQueueRuntime(Options &options, bool guardOnly, QString &error,
     const QFileInfo gui(paths.value("gui").toString());
     const QFileInfo queue(paths.value("queue_dir").toString());
     const QFileInfo helper(QDir(queue.canonicalFilePath()).filePath("gpt2codex_queue_screen.py"));
-    if ((mode != QStringLiteral("prod") && mode != QStringLiteral("dev")) || paths.size() != 3
-        || !bridge.isAbsolute() || !bridge.isFile() || !bridge.isExecutable()
-        || !gui.isAbsolute() || !gui.isFile() || !gui.isExecutable()
-        || gui.canonicalFilePath() != QFileInfo(QCoreApplication::applicationFilePath()).canonicalFilePath()
-        || !queue.isAbsolute() || !queue.isDir() || !helper.isFile() || helper.isSymLink()
+    if ((mode != QStringLiteral("prod") && mode != QStringLiteral("dev")) || paths.size() != 3) {
+        error = QStringLiteral("Neplatná nebo neúplná konfigurace runtime %1.").arg(mode.toUpper());
+    } else if (!bridge.isAbsolute() || !bridge.isFile() || !bridge.isExecutable()) {
+        error = QStringLiteral("Runtime %1 nemá spustitelný Bridge CLI: %2").arg(mode.toUpper(), bridge.filePath());
+    } else if (!gui.isAbsolute() || !gui.isFile() || !gui.isExecutable()) {
+        error = QStringLiteral("Runtime %1 nemá spustitelné GUI: %2").arg(mode.toUpper(), gui.filePath());
+    } else if (!queue.isAbsolute() || !queue.isDir() || !helper.isFile() || helper.isSymLink()) {
+        error = QStringLiteral("Runtime %1 nemá dostupný Queue helper: %2").arg(mode.toUpper(), helper.filePath());
+    } else if (gui.canonicalFilePath() != QFileInfo(QCoreApplication::applicationFilePath()).canonicalFilePath()
         || (!options.bridgeCli.isEmpty() && QFileInfo(options.bridgeCli).canonicalFilePath() != bridge.canonicalFilePath())
         || (!options.queueHelper.isEmpty() && QFileInfo(options.queueHelper).canonicalFilePath() != helper.canonicalFilePath())
         || !QFileInfo(registry).isAbsolute()
         || (!options.config.isEmpty() && QDir::cleanPath(options.config) != QDir::cleanPath(registry))
-        || (guardOnly && options.runtimeMode != mode)) {
-        error = QStringLiteral("GUI a Queue runtime nesouhlasí nebo chybí build. Otevři GUI přes spouštěč runtime.");
-        return false;
+        || (!options.runtimeMode.isEmpty() && options.runtimeMode != mode)
+        || (guardOnly && options.runtimeMode.isEmpty())) {
+        error = QStringLiteral("Běžící GUI, Bridge CLI nebo Queue helper neodpovídá výběru %1. Otevři gpt2codex z nabídky aplikací.")
+            .arg(mode.toUpper());
     }
+    if (!error.isEmpty()) { return false; }
     options.bridgeCli = bridge.canonicalFilePath();
     options.queueHelper = helper.canonicalFilePath();
     options.runtimeMode = mode;
@@ -255,6 +267,14 @@ bool enforceQueueRuntime(Options &options, bool guardOnly, QString &error,
 }
 
 bool queueRuntimeCurrent(const Options &options) {
+    if (!options.runtimeGeneration.isEmpty()) {
+        struct stat running{}, installed{};
+        const auto path = QFile::encodeName(QCoreApplication::applicationFilePath());
+        if (::stat("/proc/self/exe", &running) != 0 || ::stat(path.constData(), &installed) != 0
+            || running.st_dev != installed.st_dev || running.st_ino != installed.st_ino) {
+            return false;
+        }
+    }
     Options copy = options;
     QString error;
     return enforceQueueRuntime(copy, true, error);
@@ -410,8 +430,8 @@ QString readBackendPreference() {
 class BackendRegistry final {
 public:
     BackendRegistry() : BackendRegistry(nullptr) {}
-    explicit BackendRegistry(Gpt2CodexTerminalBackend *provider, QString mode = {})
-        : mode_(std::move(mode)) {
+    explicit BackendRegistry(Gpt2CodexTerminalBackend *provider, QString mode = {}, QString verifiedDir = {})
+        : mode_(std::move(mode)), verifiedDir_(std::move(verifiedDir)) {
         if (provider) { providers_.insert(provider->id(), provider); return; }
         load(QString::fromLatin1(backendKonsole));
         load(QString::fromLatin1(backendQTerm));
@@ -457,10 +477,12 @@ private:
     void load(const QString &id) {
         const QString filename = QStringLiteral("libgpt2codex-backend-%1.so").arg(id);
         QStringList directories;
-        if (mode_ != QStringLiteral("prod")) {
+        if (!verifiedDir_.isEmpty()) {
+            directories << verifiedDir_;
+        } else if (mode_ != QStringLiteral("prod")) {
             directories << QCoreApplication::applicationDirPath() + QStringLiteral("/gpt2codex-backends");
         }
-        if (mode_ != QStringLiteral("dev")) {
+        if (verifiedDir_.isEmpty() && mode_ != QStringLiteral("dev")) {
             directories << QString::fromUtf8(G2C_INSTALLED_BACKEND_DIR);
         }
         for (const QString &directory : directories) {
@@ -478,6 +500,7 @@ private:
         }
     }
     QString mode_;
+    QString verifiedDir_;
     QHash<QString, Gpt2CodexTerminalBackend *> providers_;
     std::vector<std::unique_ptr<QPluginLoader>> loaders_;
 };
@@ -2472,17 +2495,22 @@ QString queueRuntimeLabel(const QJsonObject &data) {
     const auto available = data.value("available").toObject();
     const QString selected = data.value("selected").toString();
     const QString mode = active.value("mode").toString(running.isEmpty() ? QStringLiteral("neověřen") : QStringLiteral("legacy"));
-    QString label = QStringLiteral("Běží %1 · zvoleno %2").arg(mode.toUpper(), selected.toUpper());
-    const auto paths = active.isEmpty() ? running.value("legacy_paths").toObject() : active;
-    if (!paths.isEmpty()) {
-        label += QStringLiteral("\nBridge %1 · Python %2 · GUI %3")
-            .arg(paths.value("bridge_cli").toString(), paths.value("queue_dir").toString(), paths.value("gui").toString(QStringLiteral("neurčeno")));
+    const auto target = available.value(selected).toObject();
+    const QString workerGen = active.value("generation").toString();
+    const QString targetGen = target.value("generation").toString();
+    QString label = QStringLiteral("Vybráno %1%2 · Worker %3%4").arg(
+        selected.toUpper(), targetGen.isEmpty() ? QString() : " " + targetGen.left(12),
+        mode.toUpper(), workerGen.isEmpty() ? QString() : " " + workerGen.left(12));
+    if (target.contains("error")) {
+        label += QStringLiteral("\n%1").arg(target.value("error").toString());
     }
-    if (mode == selected && !active.isEmpty() && available.value(selected).toObject() != active) {
-        label += QStringLiteral(" · načtená sada se liší od konfigurace");
+    if (!active.isEmpty() && mode != selected) {
+        label += QStringLiteral(" · Worker používá jiný runtime");
+    } else if (!active.isEmpty() && !targetGen.isEmpty() && workerGen != targetGen) {
+        label += QStringLiteral(" · Worker běží ze zastaralé generace");
     }
     if (running.isEmpty()) {
-        label += QStringLiteral(" · stav služby %1").arg(data.value("service").toString());
+        label += QStringLiteral(" · %1").arg(data.value("service_error").toString(data.value("service").toString()));
     }
     return label;
 }
@@ -2491,19 +2519,34 @@ bool queueRuntimeSwitchAvailable(const QJsonObject &data, const QString &target)
     const auto running = data.value("running").toObject();
     const auto active = running.value("runtime").toObject();
     const auto paths = data.value("available").toObject().value(target).toObject();
-    return !paths.isEmpty() && !paths.contains("error") && running.value("launcher").toBool()
+    return !data.value("revision").toString().isEmpty() && !paths.value("generation").toString().isEmpty()
+        && !paths.contains("error") && running.value("launcher").toBool()
         && (data.value("selected").toString() != target || paths != active);
+}
+
+QStringList queueRuntimeReopenArgs(const Options &options, const QString &launcher,
+                                  const QJsonObject &data, const QString &mode) {
+    const auto selected = data.value("available").toObject().value(mode).toObject();
+    const QString generation = selected.value("generation").toString();
+    if (data.value("selected").toString() != mode || generation.isEmpty()) { return {}; }
+    QStringList args{"-E", "-s", "-B", launcher, "--config", options.queueConfig,
+                     "--repo-root", options.queueRepoRoot, "--expect-generation", generation, "--desktop", "gui"};
+    if (options.queueOnly) { args << "--queue-only"; }
+    return args;
 }
 
 class MainWindow final : public QMainWindow {
 public:
     explicit MainWindow(Options options, Gpt2CodexTerminalBackend *testBackend = nullptr,
                         g2cattention::AttentionSource *source = nullptr)
-        : options_(std::move(options)), backends_(testBackend, options_.runtimeMode),
+        : options_(std::move(options)), backends_(testBackend, options_.runtimeMode, options_.runtimeBackendDir),
           markerAttention_(options_.queueOnly ? QString() : qEnvironmentVariable("XDG_RUNTIME_DIR")),
           attentionSource_(source ? source : &markerAttention_) {
         attentionClock_.start();
-        setWindowTitle(QStringLiteral("gpt2codex – správce Codex relací"));
+        const QString mode = options_.runtimeMode.isEmpty()
+            ? (QCoreApplication::applicationFilePath() == QStringLiteral("/usr/bin/gpt2codex-gui") ? "PROD" : "DEV")
+            : options_.runtimeMode.toUpper();
+        setWindowTitle(QStringLiteral("gpt2codex [%1]").arg(mode));
         resize(1100, 680);
         setMinimumSize(700, 420);
         tabs_ = new QTabWidget(this);
@@ -2512,7 +2555,23 @@ public:
         tabs_->setElideMode(Qt::ElideRight);
         tabs_->tabBar()->setExpanding(false);
         tabs_->tabBar()->setUsesScrollButtons(true);
-        setCentralWidget(tabs_);
+        auto *content = new QWidget(this);
+        auto *layout = new QVBoxLayout(content);
+        auto *identity = new QLabel(QStringLiteral("GUI %1%2").arg(mode, options_.runtimeGeneration.isEmpty()
+            ? QStringLiteral(" · generace neověřena") : " · " + options_.runtimeGeneration.left(12)), content);
+        identity->setObjectName(QStringLiteral("guiRuntimeIdentity"));
+        identity->setTextFormat(Qt::PlainText);
+        auto bold = identity->font();
+        bold.setBold(true);
+        identity->setFont(bold);
+        if (!options_.runtimeSourceRevision.isEmpty()) {
+            identity->setText(identity->text() + " · revize " + options_.runtimeSourceRevision.left(12));
+        }
+        identity->setToolTip(options_.runtimeGeneration + "\n" + options_.runtimeSourceRevision);
+        layout->addWidget(identity);
+        setupRuntimeControls(layout);
+        layout->addWidget(tabs_, 1);
+        setCentralWidget(content);
         const QString stateBase = qEnvironmentVariable("XDG_STATE_HOME", QDir::homePath() + "/.local/state");
         statusBar()->setToolTip(QStringLiteral("CLI: %1\nConfig: %2\nRegistry relací: %3/gpt2codex/screen-sessions\nGUI čte jen registrované identity; seznam fyzických socketů není seznam projektů.")
             .arg(options_.bridgeCli, options_.config.isEmpty() ? defaultBridgeConfig() : options_.config, stateBase));
@@ -2659,7 +2718,6 @@ public:
             true
 #endif
         );
-        setupRuntimeControls();
         tabs_->addTab(workerPage_, QIcon::fromTheme("system-run"), QStringLiteral("Queue Worker"));
         tabs_->tabBar()->setTabButton(0, QTabBar::LeftSide, nullptr);
         tabs_->tabBar()->setTabButton(0, QTabBar::RightSide, nullptr);
@@ -2730,24 +2788,30 @@ protected:
     }
 
 private:
-    void setupRuntimeControls() {
+    void setupRuntimeControls(QVBoxLayout *layout) {
         auto *row = new QHBoxLayout;
-        runtimeLabel_ = new QLabel(QStringLiteral("Runtime Workeru se ověřuje."), workerPage_);
+        runtimeLabel_ = new QLabel(options_.queueRepoRoot.isEmpty()
+            ? QStringLiteral("Worker nelze ověřit bez pracovního adresáře Queue.")
+            : QStringLiteral("Runtime Workeru se ověřuje."), this);
         runtimeLabel_->setObjectName(QStringLiteral("queueRuntimeStatus"));
         runtimeLabel_->setTextFormat(Qt::PlainText);
         runtimeLabel_->setWordWrap(true);
         row->addWidget(runtimeLabel_, 1);
         for (const QString &mode : {QStringLiteral("prod"), QStringLiteral("dev")}) {
-            auto *button = new QPushButton(mode.toUpper(), workerPage_);
+            auto *button = new QPushButton(QStringLiteral("Přepnout na %1").arg(mode.toUpper()), this);
             button->setEnabled(false);
             button->setObjectName(mode + QStringLiteral("RuntimeButton"));
             runtimeButtons_.insert(mode, button);
             row->addWidget(button);
             connect(button, &QPushButton::clicked, this, [this, mode] {
-                queryRuntime(mode);
+                if (QMessageBox::question(this, QStringLiteral("Přepnutí runtime"),
+                    QStringLiteral("Přepnout Worker a znovu otevřít GUI v režimu %1?").arg(mode.toUpper()))
+                    == QMessageBox::Yes) {
+                    queryRuntime(mode);
+                }
             });
         }
-        static_cast<QVBoxLayout *>(workerPage_->layout())->insertLayout(1, row);
+        layout->addLayout(row);
 #ifndef G2C_GUI_TEST
         connect(&runtimeTimer_, &QTimer::timeout, this, [this] { queryRuntime({}); });
         runtimeTimer_.start(8000);
@@ -2759,9 +2823,10 @@ private:
         if (runtimeQuery_ || options_.queueHelper.isEmpty() || options_.queueRepoRoot.isEmpty()) { return; }
         const QString python = QStandardPaths::findExecutable(QStringLiteral("python3"));
         if (python.isEmpty()) { return; }
-        const QString script = QFileInfo(options_.queueHelper).dir().filePath("gpt2codex-github-queue.py");
-        QStringList args{"-E", "-s", "-B", script, "--config", options_.queueConfig,
-                         "--repo-root", options_.queueRepoRoot};
+        const QString launcher = options_.runtimeLauncher.isEmpty()
+            ? QFileInfo(options_.queueHelper).dir().filePath("gpt2codex_queue_runtime.py") : options_.runtimeLauncher;
+        QStringList args{"-E", "-s", "-B", launcher, "--config", options_.queueConfig,
+                         "--repo-root", options_.queueRepoRoot, "queue"};
         if (mode.isEmpty()) {
             args << "runtime-status";
         } else {
@@ -2773,13 +2838,14 @@ private:
         auto *proc = new QProcess(this);
         runtimeQuery_ = proc;
         connect(proc, qOverload<int, QProcess::ExitStatus>(&QProcess::finished), this,
-            [this, proc, mode, python](int code, QProcess::ExitStatus status) {
+            [this, proc, mode, python, launcher](int code, QProcess::ExitStatus status) {
                 runtimeQuery_ = nullptr;
                 runtimeSwitching_ = false;
                 const auto data = QJsonDocument::fromJson(proc->readAllStandardOutput()).object();
                 const QString diagnostic = QString::fromUtf8(proc->readAllStandardError()).trimmed();
                 proc->deleteLater();
                 if (code != 0 || status != QProcess::NormalExit || data.isEmpty()) {
+                    for (auto *button : runtimeButtons_) { button->setEnabled(false); }
                     runtimeLabel_->setText(diagnostic.isEmpty() ? QStringLiteral("Stav runtime nelze ověřit.") : diagnostic);
                     if (!mode.isEmpty()) {
                         QMessageBox::warning(this, QStringLiteral("Přepnutí runtime"), runtimeLabel_->text());
@@ -2787,15 +2853,13 @@ private:
                     return;
                 }
                 applyRuntimeStatus(data);
-                if (!mode.isEmpty() && data.value("selected").toString() == mode) {
-                    const QString launcher = QFileInfo(options_.queueHelper).dir().filePath("gpt2codex_queue_runtime.py");
-                    QStringList guiArgs{"-E", "-s", "-B", launcher, "--config", options_.queueConfig,
-                                        "--repo-root", options_.queueRepoRoot, "gui"};
-                    if (options_.queueOnly) { guiArgs << "--queue-only"; }
-                    if (QProcess::startDetached(python, guiArgs)) {
+                if (!mode.isEmpty()) {
+                    const auto guiArgs = queueRuntimeReopenArgs(options_, launcher, data, mode);
+                    if (!guiArgs.isEmpty() && QProcess::startDetached(python, guiArgs)) {
                         quitGui();
                     } else {
-                        runtimeLabel_->setText(QStringLiteral("Worker byl přepnut. Otevři GUI přes spouštěč runtime."));
+                        runtimeLabel_->setText(runtimeLabel_->text()
+                            + QStringLiteral("\nNové GUI se nepodařilo otevřít. Použij spouštěč gpt2codex."));
                     }
                 }
             });
@@ -2812,7 +2876,16 @@ private:
 
     void applyRuntimeStatus(const QJsonObject &data) {
         runtimeRevision_ = data.value("revision").toString();
-        runtimeLabel_->setText(queueRuntimeLabel(data));
+        QString label = queueRuntimeLabel(data);
+        const QString mode = data.value("selected").toString();
+        const QString generation = data.value("available").toObject().value(mode).toObject().value("generation").toString();
+        if (!options_.runtimeGeneration.isEmpty() && !generation.isEmpty()
+            && (options_.runtimeMode != mode || options_.runtimeGeneration != generation)) {
+            label += QStringLiteral("\nGUI používá jinou generaci. Otevři jej znovu přes gpt2codex.");
+        }
+        runtimeLabel_->setText(label);
+        runtimeLabel_->setToolTip(QStringLiteral("Vybraná generace %1\nGenerace Workeru %2").arg(generation,
+            data.value("running").toObject().value("runtime").toObject().value("generation").toString()));
         for (auto it = runtimeButtons_.cbegin(); it != runtimeButtons_.cend(); ++it) {
             const auto paths = data.value("available").toObject().value(it.key()).toObject();
             it.value()->setEnabled(queueRuntimeSwitchAvailable(data, it.key()));
@@ -3327,9 +3400,21 @@ int selfTest(const Options &options) {
 #include "moc_lifecycle_tests.cpp"
 #else
 int main(int argc, char *argv[]) {
+    if (argc == 2 && QByteArray(argv[1]) == "--runtime-ui-protocol") {
+        std::puts("gpt2codex-runtime-ui-1");
+        return 0;
+    }
     QApplication app(argc, argv);
     QCoreApplication::setApplicationName(QStringLiteral("gpt2codex-gui"));
     Options options;
+    const auto launch = QJsonDocument::fromJson(qgetenv("G2C_GUI_RUNTIME")).object();
+    if (launch.value("managed").toBool()) {
+        options.runtimeMode = launch.value("mode").toString();
+    }
+    options.runtimeGeneration = launch.value("generation").toString();
+    options.runtimeSourceRevision = launch.value("source_revision").toString();
+    options.runtimeBackendDir = launch.value("backend_dir").toString();
+    options.runtimeLauncher = qEnvironmentVariable("G2C_GUI_LAUNCHER");
     QString error;
     if (!parseOptions(app.arguments(), options, error)) {
         std::fprintf(stderr, "gpt2codex-gui: %s\n", error.toUtf8().constData());
@@ -3340,7 +3425,7 @@ int main(int argc, char *argv[]) {
     if (options.settingsProbe || options.backendProbe) {
         const QSettings settings = guiSettings();
         const QString selection = readBackendPreference();
-        const BackendRegistry registry;
+        const BackendRegistry registry(nullptr, options.runtimeMode, options.runtimeBackendDir);
         const QByteArray effective = registry.resolve(selection).toUtf8();
         const QByteArray configured = selection.toUtf8();
         if (options.settingsProbe) {

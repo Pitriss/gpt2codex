@@ -1,3 +1,12 @@
+gpt2codex (0.1.7) unstable; urgency=medium
+
+  * Verify the complete PROD runtime as one Debian package and add
+    gpt2codex-open for desktop and command-line launches.
+  * Show the GUI, selected and Worker runtime separately and guard switches
+    while Queue claims or managed app-server sessions are active.
+
+ -- Pitriss <5106460+Pitriss@users.noreply.github.com>  Thu, 10 Dec 2026 00:00:00 +0100
+
 gpt2codex (0.1.6) unstable; urgency=medium
 
   * Fix false positive handoff validation and preserve safe report entries.

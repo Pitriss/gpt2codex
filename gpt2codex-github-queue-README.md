@@ -595,10 +595,10 @@ Projektová fronta živý ruční Codex dál rozpoznává jako obsazený projekt
 
 ### Diagnostika starších interaktivních slotů
 
-Otevření konkrétní úlohy v nově sestaveném Qt6, bez autoattach jiných relací:
+Otevření Queue bez automatického připojení ostatních relací.
 
 ```sh
-./target/release/gpt2codex-gui --bridge-cli "$PWD/target/release/gpt2codex" --queue-helper "$PWD/gpt2codex_queue_screen.py" --queue-only
+gpt2codex-open gui --queue-only
 ```
 
 Stávající živé legacy TUI ze staršího vydání lze připojit přes **Otevřít vybranou úlohu**. V běžném GUI stejné přepínače bez
@@ -940,13 +940,18 @@ doplň do stejného soukromého JSON tyto klíče vedle ostatních nastavení.
 
 Vybraná sada vyžaduje všechny tři absolutní cesty. Vynechaná sada `prod`
 použije uvedené instalační cesty. DEV vyžaduje vlastní sadu bez sdílených
-komponent s PROD. Python Worker
-a jeho moduly tvoří jednu sadu ve stejném adresáři. GUI načítá Qt moduly
-z příslušného build nebo instalačního adresáře. Chybějící build zablokuje
-přechod. V režimu s novými klíči vybírá Rust CLI sada runtime a starý klíč
+komponent s PROD. DEV GUI musí být sestavené z verze s viditelným režimem.
+Starší DEV binárku spouštěč rozpozná a uvede cestu k jejímu buildu. Až DEV
+Worker nebude pracovat, může operátor přestavět GUI na dosavadní cestě
+a řízeně znovu načíst DEV generaci. Python Worker a jeho moduly tvoří jednu
+sadu. Instalovaný PROD potřebuje manifest z celého Debian balíčku,
+včetně obou Qt modulů. Chybějící součást nebo odlišný obsah zablokuje
+spuštění a přepnutí na tuto sadu. V režimu s novými klíči vybírá Rust CLI sada runtime a starý klíč
 `bridge_cli` se v souboru zachovává pro případ návratu k legacy configu.
 
-Debian instaluje stabilní spouštěč do `/usr/share/gpt2codex`. Při jednorázovém
+Debian poskytuje spouštěč `gpt2codex-open` a položku **gpt2codex** v nabídce
+aplikací. Pro otevření samotné Queue použij `gpt2codex-open gui --queue-only`.
+Při jednorázovém
 přechodu uprav existující uživatelskou jednotku
 `gpt2codex-github-queue.service`, až je Worker nečinný a bez nejasného claimu.
 Zjisti původní jednotku příkazem:
@@ -983,15 +988,17 @@ restart existující služby. Ověř nové spuštění přes `runtime-status`.
 
 ```sh
 systemctl --user restart gpt2codex-github-queue.service
-python3 -E -s -B /usr/share/gpt2codex/gpt2codex_queue_runtime.py --repo-root /absolute/existing/queue-workspace queue runtime-status
-python3 -E -s -B /usr/share/gpt2codex/gpt2codex_queue_runtime.py --repo-root /absolute/existing/queue-workspace queue runtime-switch dev --revision REVIZE_Z_RUNTIME_STATUS
-python3 -E -s -B /usr/share/gpt2codex/gpt2codex_queue_runtime.py --repo-root /absolute/existing/queue-workspace gui
+gpt2codex-open --repo-root /absolute/existing/queue-workspace queue runtime-status
+gpt2codex-open --repo-root /absolute/existing/queue-workspace gui
 ```
 
-Queue Worker karta rozlišuje zvolený režim od právě běžící sady. Tlačítka
-PROD a DEV provedou stejnou kontrolu revize, zámku a stavu úloh jako CLI.
-Při aktivní, schválené nebo nejisté úloze se přechod odmítne. Po přechodu GUI
-otevře novou odpovídající variantu. Po CLI přechodu otevři GUI přes spouštěč
+Titulek a horní řádek určují, které GUI je otevřené. Druhý řádek rozlišuje
+vybranou sadu od ověřeného Workeru a ukazuje jejich generace. Plné generace
+jsou v nápovědě po najetí myší a v `runtime-status`. Tlačítka **Přepnout na
+PROD** a **Přepnout na DEV** používají stejný příkaz jako CLI. Aktivní či
+schválené úlohy, neuzavřené claimy a živé spravované relace app-serveru
+přepnutí blokují. Po potvrzeném přechodu spouštěč znovu otevře GUI pro
+ověřenou generaci. Po CLI přechodu otevři GUI přes spouštěč
 nebo desktop položku. Pokud selže ověření startu, příkaz zkusí vrátit předchozí
 config a službu. Při hlášení neověřeného rollbacku zkontroluj žurnál
 uživatelské jednotky. Pokud přestavíš aktivní runtime na stejných cestách,
@@ -1005,28 +1012,36 @@ Issue, celý SHA-256 a shodu běžící a vybrané generace DEV. Pokud souhlasí
 i vazba úložiště, aktualizuje generaci schválení a odstraní blokaci.
 Úloha čeká na běžné převzetí Workerem.
 
-### Aktivace PROD a návrat na DEV
+### Aktivace PROD a návrat
 
-Po vydání ověř nečinnost Workeru přes `list-active` a `worker-ready`.
-Pozastav další schvalování a vyřeš případné nejasné claimy. Po instalaci
-ověřeného balíčku operátorem použij `runtime-status` přes stabilní spouštěč
-uvedený výše. Zkontroluj dostupnost kompletní sady PROD i sady DEV pro návrat.
-Při přechodu z 0.1.4 bez spouštěče nejprve použij popsanou migraci stávající
-uživatelské jednotky. Zachovej explicitní backend i ostatní nastavení. U
-jednotky se spouštěčem ověř `KillMode=process`.
+1. Po schválení nasazení ověř SHA-256 balíčku a ulož předchozí ověřený
+   balíček pro stejnou architekturu. Zkontroluj `list-active` a
+   `worker-ready`, pozastav schvalování a vyřeš nejasné claimy. Uzavři
+   spravované relace app-serveru. Pokud Worker už běží v PROD, po ověření
+   nečinnosti ho zastav přes stávající jednotku s `KillMode=process`.
+2. Nainstaluj celý nový balíček například příkazem
+   `sudo apt install ./gpt2codex_0.1.7_amd64.deb`. Je-li potřeba, proveď výše
+   popsanou jednorázovou migraci jednotky. Zastavený PROD Worker spusť přes
+   `systemctl --user start gpt2codex-github-queue.service`.
+3. Použij `gpt2codex-open queue runtime-status`. Pokud běží DEV a je vybráno
+   DEV, musí jeho zaznamenaná generace odpovídat `available.dev.generation`,
+   aby bylo možné DEV po případném selhání obnovit. Po změně zdrojů nejprve
+   obnov aktuální DEV generaci řízeným restartem nečinného Workeru. Potom
+   zvol v GUI **Přepnout na PROD** nebo zavolej
+   `gpt2codex-open queue runtime-switch prod --revision REVIZE_Z_RUNTIME_STATUS`.
+   Hodnota pro zápis je vrchní pole `revision` ze stavu konfigurace.
+   Potvrď `selected=prod`, běžící ověřený Worker a shodné hodnoty
+   `running.runtime.generation` a `available.prod.generation`.
+4. Pro návrat na dřívější PROD zopakuj kontrolu nečinnosti a zastav
+   Worker s `KillMode=process`. Nainstaluj celý uložený balíček příkazem
+   `sudo apt install --allow-downgrades ./PREDCHOZI_BALICEK.deb`.
+   Spusť jednotku a ověř generaci prostředky dodanými předchozím vydáním.
+   Při návratu na 0.1.6 použij jeho Python spouštěč z `ExecStart`, protože
+   balíček ještě neobsahuje `gpt2codex-open`. Starší generace vyžaduje
+   nové schválení úloh navázaných na jiný build.
 
-V kartě Queue Worker přepni na **PROD**. Přes CLI použij ve stejném spouštěči
-příkaz `queue runtime-switch prod --revision REVIZE_Z_RUNTIME_STATUS`.
-Potvrď přes `runtime-status`, že běží ověřená sada PROD, a otevři GUI přes
-spouštěč. Při návratu ověř nečinnost a dostupnost DEV znovu a použij **DEV**
-nebo `queue runtime-switch dev --revision REVIZE_Z_RUNTIME_STATUS` s čerstvou
-revizí. Pak ověř běžící DEV a otevři odpovídající GUI.
-
-Při volitelné kontrole po přepnutí spusť dvě syntetické úlohy v různých
-testovacích projektech. Během souběhu otevři a zavři Console v Konsole
-i QTermWidgetu. Ověř pokračování běhu a dostupný Text log po dokončení.
-Na testovacím Issue s povolenými přílohami ověř import a export jednoho
-textového dokumentu.
+Přechod na DEV kvůli vývoji je samostatná volba **Přepnout na DEV**.
+Použij kompatibilní DEV build a ověř, že GUI, výběr i Worker uvádějí DEV.
 
 ## Publikace jednotlivých souborů
 

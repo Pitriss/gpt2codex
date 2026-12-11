@@ -260,7 +260,11 @@ class AlphaTests(unittest.TestCase):
                      'usr/lib/fixture/gpt2codex/backends/libgpt2codex-backend-qtermwidget.so']:
             target=package/name;target.parent.mkdir(parents=True,exist_ok=True)
             shutil.copyfile('/bin/true',target)
+            target.chmod(0o755)
+        (package/'usr/bin/gpt2codex-open').write_text('#!/bin/sh\nexit 0\n')
+        (package/'usr/bin/gpt2codex-open').chmod(0o755)
         for name,data in {'usr/share/gpt2codex/backends.json':'{"konsole":true,"qtermwidget":true}',
+                          'usr/share/applications/gpt2codex.desktop':'Exec=/usr/bin/gpt2codex-open --desktop gui\n',
                           'usr/share/doc/gpt2codex/gpt2codex-github-queue-README.md.gz':'fixture',
                           'usr/share/doc/gpt2codex/examples/gpt2codex-github-queue.service.example':'fixture',
                           'usr/share/doc/gpt2codex/cargo-licenses/versions.json':'[]'}.items():
@@ -269,10 +273,12 @@ class AlphaTests(unittest.TestCase):
             helper for helper in alpha.HELPERS if helper.startswith('gpt2codex_queue_')
         )]:
             (package/'usr/share/gpt2codex'/name).write_text('# synthetic helper\n')
+        with patch.object(alpha, 'source_revision', return_value='a' * 64):
+            alpha.seal_runtime(package)
         deb=self.base/'fixture.deb'
         built=subprocess.run(['dpkg-deb','--build','--root-owner-group',str(package),str(deb)],capture_output=True,text=True)
         self.assertEqual(built.returncode,0,built.stdout+built.stderr)
-        with patch.object(alpha,'ROOT',source),patch.dict(os.environ,{'TMPDIR':str(scratch)}),patch.object(alpha,'run',wraps=alpha.run) as extract:
+        with patch.object(alpha,'ROOT',source),patch.object(alpha, 'source_revision', return_value='a' * 64),patch.dict(os.environ,{'TMPDIR':str(scratch)}),patch.object(alpha,'run',wraps=alpha.run) as extract:
             alpha.inspect_deb(deb,arch)
         unpacked=Path(extract.call_args.args[0][-1])
         self.assertEqual(unpacked.parent,scratch)
@@ -291,7 +297,7 @@ class AlphaTests(unittest.TestCase):
         (work/'os-release').write_text('VERSION_ID=13\nVERSION_CODENAME=excalibur\n')
         body=(ROOT/'gpt2codex-alpha-container.sh').read_text().split('elif [ "$mode" = smoke ]; then\n',1)[1].rsplit('\nelse\n',1)[0]
         body='version='+alpha.VERSION+'\n'+body
-        replacements={'/usr/bin/gpt2codex-gui':'fixture_gui','/etc/os-release':str(work/'os-release'),
+        replacements={'/usr/bin/gpt2codex-gui':'fixture_gui','/usr/bin/gpt2codex-open':'fixture_open','/etc/os-release':str(work/'os-release'),
                       '/usr/lib/':str(work/'lib')+'/','/work/':str(work/'work')+'/',
                       '/out/':str(work/'out')+'/','/input/':str(work/'input')+'/',
                       'apt-get':'fixture_apt_get','dpkg-query':'fixture_dpkg_query'}
@@ -317,6 +323,7 @@ python3() {
     esac
 }
 fixture_gui() { if test "$G2C_FAIL" = backend; then printf 'konsole=0 qtermwidget=1\n'; else printf 'konsole=1 qtermwidget=1\n'; fi; }
+fixture_open() { trace "launcher $*"; test "$G2C_FAIL" != launcher; }
 ldd() { trace "ldd $*"; if test "$G2C_FAIL" = elf; then printf 'library => not found\n'; else printf 'library => fixture\n'; fi; }
 '''
         env={**os.environ,'G2C_TRACE':str(work/'trace'),'G2C_FAIL':failure,'G2C_PRESENT':'yes' if present else 'no'}
@@ -333,13 +340,14 @@ ldd() { trace "ldd $*"; if test "$G2C_FAIL" = elf; then printf 'library => not f
                 self.assertIn('systemd- systemd-sysv-',trace)
                 self.assertEqual(trace.count('ldd '),4)
                 self.assertIn(' self-test ',trace)
+                self.assertIn('launcher gui --self-test',trace)
                 self.assertLess(trace.index('purge -y gpt2codex'),trace.rindex(' sentinel '))
                 self.assertTrue((work/'out/init-before.tsv').exists())
                 self.assertTrue((work/'out/init-after.tsv').exists())
                 self.assertIn('ALPHA_SMOKE_STEP=sentinels',cp.stdout)
 
     def test_smoke_keeps_inspection_solver_backend_elf_selftest_and_cleanup_guards(self):
-        for failure in ['inspect','solver','backend','elf','self-test','purge','sentinel']:
+        for failure in ['inspect','solver','backend','elf','self-test','launcher','purge','sentinel']:
             with self.subTest(failure=failure):
                 cp,trace,work=self.smoke_fixture(failure=failure)
                 self.assertNotEqual(cp.returncode,0,trace)

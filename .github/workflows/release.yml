@@ -259,7 +259,7 @@ jobs:
         with:
           pattern: release-*
           path: artifacts
-      - name: Refuse missing amd64 or mandatory Debian installation evidence
+      - name: Verify packaged PROD generation and mandatory Debian installation evidence
         run: |
           mkdir -p .tmp .log
           python3 ./gpt2codex-alpha.py release-index --artifacts artifacts --destination release-inputs

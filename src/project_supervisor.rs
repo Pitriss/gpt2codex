@@ -9,6 +9,7 @@ use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
 // Operator-only synthetic lifecycle. No production launcher or recovery grant.
+#[cfg(not(feature = "debian-package"))]
 #[path = "supervisor_smoke.rs"]
 mod smoke;
 
@@ -530,7 +531,10 @@ pub fn cli(args: impl Iterator<Item = String>) -> Result<()> {
     let mut args = args;
     let action = args.next().ok_or("supervisor_action_required")?;
     if action == "synthetic-smoke" || action == "synthetic-dummy" {
+        #[cfg(not(feature = "debian-package"))]
         return smoke::cli(&action, args.collect());
+        #[cfg(feature = "debian-package")]
+        return Err("synthetic_requires_checkout_build");
     }
     let mut config = None;
     let mut directory = None;

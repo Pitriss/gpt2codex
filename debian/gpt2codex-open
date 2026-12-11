@@ -1,0 +1,5 @@
+#!/bin/sh
+if [ "$#" -eq 0 ]; then
+    set -- gui
+fi
+exec /usr/bin/python3 -E -s -B /usr/share/gpt2codex/gpt2codex_queue_runtime.py "$@"

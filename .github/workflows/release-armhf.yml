@@ -181,11 +181,13 @@ jobs:
           deb=pathlib.Path('out/validated')/report['package']
           assert deb.is_file() and deb.name.startswith('gpt2codex_') and deb.name.endswith('_armhf.deb')
           assert hashlib.sha256(deb.read_bytes()).hexdigest()==report['sha256']
-          assert subprocess.check_output(['dpkg-deb','-f',str(deb),'Architecture'],text=True).strip()=='armhf'
           # A clean checkout has no .tmp; use disposable runner-local scratch.
           with tempfile.TemporaryDirectory(prefix='g2c-armhf-inspect-',dir=os.environ['RUNNER_TEMP']) as scratch:
+              env={**os.environ,'TMPDIR':scratch}
+              assert subprocess.check_output(['dpkg-deb','-f',str(deb),'Architecture'],
+                                             text=True,env=env).strip()=='armhf'
               subprocess.run(['python3','./gpt2codex-alpha.py','inspect','--deb',str(deb),'--arch','armhf'],
-                             env={**os.environ,'TMPDIR':scratch},check=True)
+                             env=env,check=True)
           PY
       - name: Preserve armhf diagnostics and validated package if available
         if: always()

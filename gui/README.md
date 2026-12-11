@@ -246,10 +246,13 @@ Required core build packages: `qt6-base-dev`, `cmake`, `g++`. Install at least o
 
 From the project root use `bash ./tests/integration/gpt2codex-p0ic-qt6-test-v2.sh`. The GUI build uses the installed Qt6 and qtermwidget6 CMake package configuration, not a combined pkg-config preflight. Debian 13 QTermWidget6 also needs the unversioned `libutf8proc.so` development linker library; `libutf8proc3` alone is insufficient. Install `libutf8proc-dev` using `sudo apt-get install libutf8proc-dev` before building. CMake checks this dependency and reports a focused error if it is absent. It compiles an executable at `target/release/gpt2codex-gui` and invokes its read-only `--self-test`. It does **not** open GUI windows or attach existing sessions during testing.
 
-To open the GUI separately:
+For daily use, open **gpt2codex** from the application menu or run
+`gpt2codex-open`. To open a checkout build, configure the separate DEV bundle
+and select it using the [Queue runtime controls](../gpt2codex-github-queue-README.md#výběr-runtime-prod-a-dev).
+In a checkout with DEV selected, use the same runtime launcher.
 
 ```sh
-./target/release/gpt2codex-gui
+python3 -E -s -B ./gpt2codex_queue_runtime.py --repo-root "$PWD" gui
 ```
 
 With CMake's default `BUILD_TESTING=ON`, the helper also builds
@@ -756,8 +759,9 @@ Při instalaci CMake/Debian jsou `gpt2codex_queue_screen.py`,
 `gpt2codex-github-queue.py` a jejich lokální Python moduly uloženy společně do
 `/usr/share/gpt2codex/`. GUI hledá **oba** skripty v jedné složce; samotný
 `gpt2codex-github-queue.py` není platná hodnota `--queue-helper`.
-Standardní desktopové spuštění `gpt2codex-gui` nepotřebuje žádné explicitní
-`--queue-helper` ani `--bridge-cli`.
+Položka **gpt2codex** v nabídce a příkaz `gpt2codex-open` používají stejné
+ověření runtime. V horním řádku okna je režim a generace GUI, pod nimi
+výběr runtime a skutečně běžící Worker.
 
 Pracovní adresář Queue Workera není instalační cesta skriptů. GUI jej získá z
 privátní konfigurace `~/.config/gpt2codex/github-queue/config.json`, z položky

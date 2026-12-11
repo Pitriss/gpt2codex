@@ -12,10 +12,10 @@ export TMPDIR = $(CURDIR)/.alpha-build/tmp
 
 override_dh_auto_configure:
 	mkdir -p .alpha-build/tmp .alpha-build/bin
-	cmake -S gui -B .alpha-build/gui -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=/usr -DCMAKE_INSTALL_LIBDIR=lib/$(DEB_HOST_MULTIARCH) -DCMAKE_RUNTIME_OUTPUT_DIRECTORY=$(CURDIR)/.alpha-build/bin -DG2C_REQUIRE_ALL_BACKENDS=ON -DBUILD_TESTING=ON
+	cmake -S gui -B .alpha-build/gui -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=/usr -DCMAKE_INSTALL_LIBDIR=lib/$(DEB_HOST_MULTIARCH) -DCMAKE_RUNTIME_OUTPUT_DIRECTORY=$(CURDIR)/.alpha-build/bin -DG2C_REQUIRE_ALL_BACKENDS=ON -DG2C_PACKAGED_GUI=ON -DBUILD_TESTING=ON
 
 override_dh_auto_build:
-	cargo build --frozen --release
+	cargo build --frozen --release --features debian-package
 	install -m 755 .alpha-build/cargo/release/gpt2codex .alpha-build/bin/gpt2codex
 	cmake --build .alpha-build/gui --parallel 2
 
@@ -29,12 +29,17 @@ endif
 override_dh_auto_install:
 	DESTDIR=$(CURDIR)/debian/gpt2codex cmake --install .alpha-build/gui
 	install -D -m 755 .alpha-build/cargo/release/gpt2codex debian/gpt2codex/usr/bin/gpt2codex
+	install -D -m 755 debian/gpt2codex-open debian/gpt2codex/usr/bin/gpt2codex-open
 	install -D -m 644 debian/gpt2codex.desktop debian/gpt2codex/usr/share/applications/gpt2codex.desktop
 	install -D -m 644 gui/README.md debian/gpt2codex/usr/share/doc/gpt2codex/gui/README.md
 	python3 ./gpt2codex-alpha.py licenses --destination debian/gpt2codex/usr/share/doc/gpt2codex/cargo-licenses
 
 override_dh_strip:
 	dh_strip --no-automatic-dbgsym
+
+# Hash the final payload after debhelper has stripped the binaries.
+execute_before_dh_gencontrol:
+	python3 -B ./gpt2codex-alpha.py seal-runtime --root debian/gpt2codex
 
 override_dh_dwz:
 	# No separate debug package is produced; avoid orphaned multifile debug data.
