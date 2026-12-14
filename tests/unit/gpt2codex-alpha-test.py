@@ -323,7 +323,7 @@ python3() {
     esac
 }
 fixture_gui() { if test "$G2C_FAIL" = backend; then printf 'konsole=0 qtermwidget=1\n'; else printf 'konsole=1 qtermwidget=1\n'; fi; }
-fixture_open() { trace "launcher $*"; test -f "$XDG_CONFIG_HOME/chatgpt2codex/config.toml" && test -d "$XDG_CONFIG_HOME/chatgpt2codex/projects" && test -d "$HOME/project-root" && test "$G2C_FAIL" != launcher; }
+fixture_open() { trace "launcher $*"; test -f "$XDG_CONFIG_HOME/chatgpt2codex/config.toml" && test -f "$XDG_CONFIG_HOME/chatgpt2codex/projects/gpt2codex.toml" && test -d "$XDG_CONFIG_HOME/chatgpt2codex/projects" && test -d "$HOME/project-root/gpt2codex" && test "$G2C_FAIL" != launcher; }
 ldd() { trace "ldd $*"; if test "$G2C_FAIL" = elf; then printf 'library => not found\n'; else printf 'library => fixture\n'; fi; }
 '''
         env={**os.environ,'G2C_TRACE':str(work/'trace'),'G2C_FAIL':failure,'G2C_PRESENT':'yes' if present else 'no'}
@@ -337,9 +337,10 @@ ldd() { trace "ldd $*"; if test "$G2C_FAIL" = elf; then printf 'library => not f
                 cp,trace,work=self.smoke_fixture(present=present,distribution='debian' if present else 'devuan')
                 self.assertEqual(cp.returncode,0,cp.stdout+cp.stderr)
                 registry=work/'work/config/chatgpt2codex'
-                project=work/'work/home/project-root'
-                self.assertEqual((registry/'config.toml').read_text(),f'[workspace]\nproject_dir = "{project}"\n')
+                project=work/'work/home/project-root/gpt2codex'
+                self.assertEqual((registry/'config.toml').read_text(),f'[workspace]\nproject_dir = "{project.parent}"\n')
                 self.assertTrue((registry/'projects').is_dir())
+                self.assertEqual((registry/'projects/gpt2codex.toml').read_text(),'[project]\ntype = "non-git"\nid = "gpt2codex"\ndirectory = "gpt2codex"\n')
                 self.assertTrue(project.is_dir())
                 self.assertIn(' inspect --deb ',trace)
                 self.assertIn('systemd- systemd-sysv-',trace)

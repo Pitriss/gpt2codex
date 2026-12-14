@@ -85,12 +85,14 @@ elif [ "$mode" = smoke ]; then
     esac
     export HOME=/work/home XDG_STATE_HOME=/work/state XDG_CONFIG_HOME=/work/config SCREENDIR=/work/screens
     export SCREENRC=/dev/null SYSSCREENRC=/dev/null TMPDIR=/work/tmp
-    # The GUI self-test queries the read-only project registry. Keep it empty
-    # and private to this disposable smoke container; never mount host projects.
+    # The GUI self-test lists the Bridge session, whose root must be registered.
+    # Use one inert non-Git project in this disposable container; never mount host projects.
     registry_dir="$XDG_CONFIG_HOME/chatgpt2codex"
     project_dir="$HOME/project-root"
-    mkdir -p "$registry_dir/projects" "$project_dir"
+    project_root="$project_dir/gpt2codex"
+    mkdir -p "$registry_dir/projects" "$project_root"
     printf '[workspace]\nproject_dir = "%s"\n' "$project_dir" > "$registry_dir/config.toml"
+    printf '[project]\ntype = "non-git"\nid = "gpt2codex"\ndirectory = "gpt2codex"\n' > "$registry_dir/projects/gpt2codex.toml"
     # Inert fixture records/socket. No user registry or multiplexer is mounted.
     python3 /src/gpt2codex-alpha.py sentinel --directory /work/preserved --create
     printf 'ALPHA_SMOKE_STEP=init-dependencies\n'
